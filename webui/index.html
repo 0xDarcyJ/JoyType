@@ -1,26 +1,37 @@
 <!doctype html>
-<html lang="zh">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <title>JoyType</title>
+  <script>
+    (() => {
+      const params = new URLSearchParams(location.search);
+      const platform = params.get('platform') || (/Mac|iPhone|iPad/.test(navigator.platform) ? 'darwin' : '');
+      document.documentElement.classList.toggle('platform-mac', platform === 'darwin');
+    })();
+  </script>
   <style id="critical-shell">
     html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#e8eeee}
+    html.platform-mac,html.platform-mac body{background:transparent}
     #viewport{position:fixed;inset:0;display:grid;place-items:center;background:#e8eeee}
+    html.platform-mac #viewport{background:transparent}
     #stage{position:relative;width:100%;height:100%;overflow:hidden}
+    html.platform-mac #stage{border-radius:16px;background:#e8eeee}
     #app{position:absolute;left:0;top:0;width:1600px;height:900px;background:#e8eeee;overflow:hidden}
+    html.platform-mac #app{border-radius:16px}
     #modelStage{position:absolute;inset:86px 0 24px 0;overflow:hidden}
     #modelWrap{position:absolute;left:50%;top:51.4%;width:400px;height:690px;transform:translate(-50%,-50%)}
     #modelImage{width:100%;height:100%;object-fit:contain;display:block}
   </style>
-  <link rel="stylesheet" href="style.css?v=live-stick-1">
+  <link rel="stylesheet" href="style.css?v=joycon-r-2">
   <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 </head>
 <body>
 <div id="viewport">
   <div id="stage"><div id="app">
     <div class="window-controls">
-      <button class="wc-min" title="Minimize" aria-label="Minimize"><span class="wc-icon"></span></button>
       <button class="wc-close" title="Close" aria-label="Close"><span class="wc-icon"></span></button>
+      <button class="wc-min" title="Minimize" aria-label="Minimize"><span class="wc-icon"></span></button>
     </div>
     <header class="header">
       <div class="header-logo">
@@ -29,9 +40,7 @@
         </div>
         <div class="header-device" id="deviceStatus" aria-label="Joy-Con offline" title="Joy-Con offline">
           <span class="device-led offline" id="connLed" aria-hidden="true"></span>
-          <span class="battery-meter level-0" id="batteryMeter" aria-label="Battery level 0 of 5">
-            <i></i><i></i><i></i><i></i><i></i>
-          </span>
+          <span class="device-chips" id="deviceChips"></span>
         </div>
       </div>
       <div class="header-center" aria-hidden="true">
@@ -51,16 +60,23 @@
 
       <section class="workspace" id="workspace">
         <div class="workspace-head">
-          <div class="device-title">JOY-CON L</div>
+          <div class="device-title" id="deviceTitle">JOY-CON L</div>
           <div class="desc" id="editingHint">DEFAULT · ALL APPS</div>
         </div>
+        <div class="permission-blocker" id="permissionBlocker" role="alert" aria-live="polite" hidden>
+          <div class="permission-blocker-copy">
+            <div class="permission-blocker-title">macOS Accessibility required</div>
+            <div class="permission-blocker-text">JoyType can see your Joy-Con, but macOS has not allowed desktop control. Enable JoyType in <span class="permission-blocker-path">System Settings &gt; Privacy &amp; Security &gt; Accessibility</span>.</div>
+          </div>
+        </div>
         <div id="modelStage" aria-label="Joy-Con model">
-          <div id="modelWrap" class="view-3d"><img id="modelImage" draggable="false" alt="Joy-Con view" src="img/model_3d.webp?v=live-stick-1"><div id="hotspots"></div></div>
+          <div id="modelWrap" class="view-3d"><img id="modelImage" draggable="false" alt="Joy-Con view" src="img/model_3d.webp?v=joycon-r-2"><div id="hotspots"></div></div>
         </div>
         <div class="workspace-controls">
+          <div class="control-group layout-control" id="layoutSwitch" aria-label="Editing device"></div>
           <div class="control-group view-control">
-            <button class="view-btn active" data-view="3d" aria-label="3D view" title="3D view"><img class="view-thumb" src="img/model_3d.webp?v=live-stick-1" alt=""></button>
-            <button class="view-btn" data-view="top" aria-label="Top view" title="Top view"><img class="view-thumb" src="img/model_top.webp?v=live-stick-1" alt=""></button>
+            <button class="view-btn active" data-view="3d" aria-label="3D view" title="3D view"><img class="view-thumb" src="img/model_3d.webp?v=joycon-r-2" alt=""></button>
+            <button class="view-btn" data-view="top" aria-label="Top view" title="Top view"><img class="view-thumb" src="img/model_top.webp?v=joycon-r-2" alt=""></button>
           </div>
         </div>
         <div id="toast" role="status"></div>
@@ -116,8 +132,25 @@
         </section>
       </aside>
     </main>
+    <div class="no-device-screen" id="noDeviceWait" role="status" aria-live="polite" aria-label="Scanning for devices">
+      <div class="no-device-content">
+        <div class="no-device-brand">JoyType</div>
+        <img class="no-device-bloom no-device-media" src="img/no_device_wait_mac.gif?v=joycon-r-3" alt="" aria-hidden="true" draggable="false">
+        <svg class="no-device-bloom no-device-svg" viewBox="0 0 100 100" fill="none" aria-hidden="true">
+          <g id="noDeviceWaitGroup" class="no-device-breath-group">
+            <path id="noDeviceWaitPath" class="no-device-breath-path"></path>
+            <g id="noDeviceWaitParticles" class="no-device-particles"></g>
+          </g>
+        </svg>
+        <div class="no-device-status">SCANNING...</div>
+        <div class="no-device-permission" id="noDevicePermission" role="alert" aria-live="polite" hidden>
+          <strong>ACCESSIBILITY REQUIRED</strong>
+          <span>Scanning can continue; enable JoyType in System Settings &gt; Privacy &amp; Security &gt; Accessibility before using desktop actions.</span>
+        </div>
+      </div>
+    </div>
   </div></div>
 </div>
-<script src="app.js?v=live-stick-1"></script>
+<script src="app.js?v=joycon-r-2"></script>
 </body>
 </html>

@@ -31,7 +31,7 @@ from .actions import (
     make_voice_action,
 )
 from .config import Config, ConfigError, ProfileConfig
-from .desktop import DesktopAdapter, ForegroundWindow, WindowsDesktopAdapter
+from .desktop import DesktopAdapter, ForegroundWindow, create_desktop_adapter
 from .state import Button, ButtonEvent, ControllerState, StickState, diff_states
 
 log = logging.getLogger(__name__)
@@ -116,7 +116,7 @@ class Binder:
 
     def __init__(self, cfg: Config, *, desktop: DesktopAdapter | None = None) -> None:
         self.cfg = cfg
-        self.desktop: DesktopAdapter = desktop or WindowsDesktopAdapter()
+        self.desktop: DesktopAdapter = desktop or create_desktop_adapter()
 
         # Last seen snapshot - used for edge detection.
         self._prev: Optional[ControllerState] = None
@@ -712,9 +712,9 @@ class Binder:
     def _handle_mouse_click(self, state: ControllerState) -> None:
         """Fire a left click on the click-button's rising edge (HID thread)."""
         mc = self.cfg.mouse
-        if mc.click_button is not None:
-            prev_held = self._prev is not None and self._prev.is_pressed(mc.click_button)
-            now_held = state.is_pressed(mc.click_button)
+        for click_button in mc.click_buttons:
+            prev_held = self._prev is not None and self._prev.is_pressed(click_button)
+            now_held = state.is_pressed(click_button)
             if now_held and not prev_held:
                 self.desktop.click_mouse("left")
 

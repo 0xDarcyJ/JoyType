@@ -30,8 +30,15 @@ from typing import Callable, Optional
 from . import __version__
 from .binder import Binder
 from .config import ConfigError, config_changed_on_disk, load_config
-from .desktop import DesktopAdapter, WindowsDesktopAdapter
-from .device import HAPTIC_CLICK, DeviceAdapter, InputReadSettings, JoyConHidAdapter
+from .desktop import DesktopAdapter, PermissionStatus, create_desktop_adapter
+from .device import (
+    HAPTIC_CLICK,
+    DeviceAdapter,
+    DeviceInfo,
+    DeviceRuntimeStatus,
+    InputReadSettings,
+    JoyConHidAdapter,
+)
 from .state import ButtonEvent, ControllerState, diff_states
 
 log = logging.getLogger("joytype")
@@ -44,6 +51,10 @@ RECONNECT_DELAY_SLOW = 2.0
 FAST_RECONNECT_WINDOW = 12.0   # seconds of fast retries after a drop
 # How often to check whether config.yaml changed on disk.
 CONFIG_CHECK_INTERVAL = 2.0
+# How often to check whether the physical device roster changed while a
+# controller stream is still alive. This lets a newly reconnected Joy-Con join
+# without waiting for the already-open side to disconnect.
+DEVICE_ROSTER_CHECK_INTERVAL_S = 1.0
 # Minimum spacing between click-feedback writes for the same physical control.
 HAPTIC_MIN_INTERVAL_S = 0.08
 
@@ -70,6 +81,10 @@ class DaemonStatus:
     charging: bool = False
     controls: tuple[str, ...] = ()  # control tokens exposed by current device
     layout_id: str = ""            # UI/layout hint for current device
+    devices: tuple[DeviceRuntimeStatus, ...] = ()
+    desktop_platform: str = ""
+    desktop_capabilities: tuple[str, ...] = ()
+    permissions: tuple[PermissionStatus, ...] = ()
 
 
 # Callback signatures. All fire on the worker thread.
@@ -107,18 +122,25 @@ class ControllerDaemon:
             raise FileNotFoundError(f"Config not found: {self.config_path}")
 
         self.device_adapter: DeviceAdapter = device_adapter or JoyConHidAdapter()
-        self.desktop: DesktopAdapter = desktop or WindowsDesktopAdapter()
+        self.desktop: DesktopAdapter = desktop or create_desktop_adapter()
 
         self._lifecycle_lock = threading.RLock()
         self._binder_lock = threading.RLock()
         self._reload_deferred_lock = threading.Lock()
         self._reload_deferred_thread: Optional[threading.Thread] = None
+        self._reload_gate = threading.Event()
+        self._reload_gate_lock = threading.Lock()
+        self._reload_gate_depth = 0
         self._worker_generation = 0
 
         # Binder is built up-front so config errors surface immediately.
         self.binder: Binder = self._build_binder()
         self._last_status: DaemonStatus = DaemonStatus(
-            connected=False, running=False
+            connected=False,
+            running=False,
+            desktop_platform=self.desktop.platform_id,
+            desktop_capabilities=tuple(self.desktop.capabilities),
+            permissions=tuple(self.desktop.permission_status()),
         )
         # Latest battery reading from the stream (coarse 0..4, -1=unknown).
         self._battery_level: int = -1
@@ -126,6 +148,7 @@ class ControllerDaemon:
         # Dedupe the "no controller found" log across a search episode.
         self._search_logged: bool = False
         self._last_haptic_at: dict[tuple[str, str], float] = {}
+        self._preserve_status_for_roster_reconnect: bool = False
 
         # Callback lists - UIs append to these. Fires on worker thread.
         self.on_status: list[StatusCallback] = []
@@ -152,9 +175,25 @@ class ControllerDaemon:
         connected = overrides.get("connected", self._last_status.connected)
         controls = overrides.get("controls", self._last_status.controls)
         layout_id = overrides.get("layout_id", self._last_status.layout_id)
+        devices = overrides.get("devices", self._last_status.devices)
         if not connected:
             controls = ()
             layout_id = ""
+            devices = ()
+        permissions = overrides.get("permissions")
+        if permissions is None:
+            try:
+                permissions = tuple(self.desktop.permission_status())
+            except Exception as exc:
+                permissions = (
+                    PermissionStatus(
+                        id="desktop.permissions",
+                        label="Desktop permissions",
+                        granted=False,
+                        required=True,
+                        detail=str(exc),
+                    ),
+                )
         with self._binder_lock:
             profile = self.binder.active_profile_name
             manual_profile = self.binder._manual_profile  # noqa: SLF001
@@ -169,6 +208,15 @@ class ControllerDaemon:
             charging=overrides.get("charging", self._charging),
             controls=tuple(controls),
             layout_id=layout_id,
+            devices=tuple(devices),
+            desktop_platform=overrides.get(
+                "desktop_platform",
+                self.desktop.platform_id,
+            ),
+            desktop_capabilities=tuple(
+                overrides.get("desktop_capabilities", self.desktop.capabilities)
+            ),
+            permissions=tuple(permissions),
         )
         if next_status == self._last_status:
             return
@@ -252,6 +300,11 @@ class ControllerDaemon:
     def status(self) -> DaemonStatus:
         return self._last_status
 
+    def refresh_status(self) -> DaemonStatus:
+        """Refresh permission-backed fields and return the latest status."""
+        self._emit_status()
+        return self._last_status
+
     # ------------------------------------------------------------------
     # Worker thread
     # ------------------------------------------------------------------
@@ -262,6 +315,53 @@ class ControllerDaemon:
 
     def _stream_is_current(self, generation: Optional[int]) -> bool:
         return generation is None or self._is_worker_current(generation)
+
+    def _session_device_statuses(self, session) -> tuple[DeviceRuntimeStatus, ...]:
+        get_statuses = getattr(session, "device_statuses", None)
+        if callable(get_statuses):
+            try:
+                return tuple(get_statuses())
+            except Exception:
+                log.debug("device_statuses failed", exc_info=True)
+        info = session.info
+        battery = self._battery_level if self._battery_level >= 0 else info.battery
+        charging = self._charging or info.charging
+        return (
+            DeviceRuntimeStatus(
+                id=info.id,
+                display_name=info.display_name,
+                layout_id=info.layout_id,
+                battery=battery,
+                charging=charging,
+                controls=info.controls,
+            ),
+        )
+
+    @staticmethod
+    def _device_roster_signature(
+        devices: tuple[DeviceRuntimeStatus, ...] | list[DeviceInfo],
+    ) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            sorted(
+                (device.id, device.layout_id)
+                for device in devices
+                if device.id
+            )
+        )
+
+    def _device_roster_changed(
+        self,
+        current_devices: tuple[DeviceRuntimeStatus, ...],
+    ) -> bool:
+        try:
+            discovered = self.device_adapter.discover()
+        except Exception:
+            log.debug("device discover failed during roster check", exc_info=True)
+            return False
+        return (
+            self._device_roster_signature(current_devices)
+            != self._device_roster_signature(discovered)
+        )
 
     def _run(self, generation: int) -> None:
         """Top-level worker loop: connect, stream, reconnect, watch config."""
@@ -289,7 +389,15 @@ class ControllerDaemon:
             if self._stop.is_set() or not self._is_worker_current(generation):
                 break
 
-            self._emit_status(connected=False, error="disconnected")
+            if self._preserve_status_for_roster_reconnect:
+                self._preserve_status_for_roster_reconnect = False
+                search_start = time.perf_counter()
+                continue
+
+            self._emit_status(
+                connected=False,
+                error="disconnected" if connected else "",
+            )
             # A fresh drop from a live connection starts the fast-retry window
             # so an idle-waking Joy-Con is re-grabbed quickly.
             if connected:
@@ -312,6 +420,7 @@ class ControllerDaemon:
         Returns True if a controller was opened and streamed, False if none was
         found this attempt.
         """
+        self._preserve_status_for_roster_reconnect = False
         try:
             session = self.device_adapter.open()
         except RuntimeError as exc:
@@ -332,6 +441,7 @@ class ControllerDaemon:
             error="",
             controls=session.info.controls,
             layout_id=session.info.layout_id,
+            devices=self._session_device_statuses(session),
         )
         self._emit_log("INFO", f"Connected: {name}")
         self._emit_log(
@@ -356,6 +466,7 @@ class ControllerDaemon:
                 curve=cfg.stick_curve,
             )
         last_keepalive = time.perf_counter()
+        last_roster_check = 0.0
         try:
             for state in session.read_states(settings):
                 if self._stop.is_set() or not self._stream_is_current(generation):
@@ -363,6 +474,13 @@ class ControllerDaemon:
                 now = time.perf_counter()
                 dt = max(now - prev_t, 1e-3)
                 prev_t = now
+                if self._reload_gate.is_set():
+                    # A UI-triggered config reload is waiting for the binder
+                    # lock. Yield this frame so the new binding table can swap
+                    # in before the next physical button press is handled.
+                    prev_state = state
+                    time.sleep(0.002)
+                    continue
 
                 # Fire button-edge events to subscribers BEFORE the binder
                 # acts on them, so the UI shows what the controller did
@@ -392,12 +510,28 @@ class ControllerDaemon:
                 for ev in events:
                     self._play_press_haptic(session, ev)
 
-                # Battery changes rarely; push a status update only on change.
+                # Battery changes rarely; push status only when the aggregate
+                # value or one child device's runtime metadata changes.
+                devices = self._session_device_statuses(session)
                 if (state.battery != self._battery_level
-                        or state.charging != self._charging):
+                        or state.charging != self._charging
+                        or devices != self._last_status.devices):
                     self._battery_level = state.battery
                     self._charging = state.charging
-                    self._emit_status()
+                    self._emit_status(devices=devices)
+
+                if (
+                    now - last_roster_check
+                    >= DEVICE_ROSTER_CHECK_INTERVAL_S
+                ):
+                    last_roster_check = now
+                    if self._device_roster_changed(devices):
+                        self._emit_log(
+                            "INFO",
+                            "Device roster changed; reconnecting input session.",
+                        )
+                        self._preserve_status_for_roster_reconnect = True
+                        break
 
                 # Optional keep-alive: poke the controller so it doesn't idle-
                 # sleep (which makes the next press laggy). Disabled when 0.
@@ -430,10 +564,11 @@ class ControllerDaemon:
                 session.close()
             except Exception:
                 pass
-            # Battery is unknown once disconnected.
-            self._battery_level = -1
-            self._charging = False
-            self._emit_status(connected=False)
+            if not self._preserve_status_for_roster_reconnect:
+                # Battery is unknown once disconnected.
+                self._battery_level = -1
+                self._charging = False
+                self._emit_status(connected=False)
         return True
 
     def _play_press_haptic(self, session, ev: ButtonEvent) -> None:
@@ -499,6 +634,10 @@ class ControllerDaemon:
                 last = now
                 if dt > MAX_DT:
                     dt = MAX_DT
+                if self._reload_gate.is_set():
+                    self._stop.wait(MOUSE_TICK)
+                    last = time.perf_counter()
+                    continue
                 try:
                     with self._binder_lock:
                         if (self._stop.is_set()
@@ -525,35 +664,63 @@ class ControllerDaemon:
 
     def reload_config(self, *, max_block_s: float | None = None) -> bool:
         """Public reload entry point (e.g. GUI 'Reload' button)."""
+        gate_reload = max_block_s is not None
+        if gate_reload:
+            self._enter_reload_gate()
         try:
             self._reload_config(lock_timeout=max_block_s)
             self._emit_log("INFO", "Config reloaded.")
             self._emit_status()
+            if gate_reload:
+                self._leave_reload_gate()
             return True
         except TimeoutError:
             self._emit_log("WARNING", "Config reload deferred; input loop is busy.")
-            self._schedule_deferred_reload()
+            scheduled = self._schedule_deferred_reload(gate_already_held=gate_reload)
+            if gate_reload and not scheduled:
+                self._leave_reload_gate()
             return False
         except ConfigError as exc:
             self._emit_log("ERROR", f"Config error: {exc}")
+            if gate_reload:
+                self._leave_reload_gate()
             return False
+        except Exception:
+            if gate_reload:
+                self._leave_reload_gate()
+            raise
 
-    def _schedule_deferred_reload(self) -> None:
+    def _enter_reload_gate(self) -> None:
+        with self._reload_gate_lock:
+            self._reload_gate_depth += 1
+            self._reload_gate.set()
+
+    def _leave_reload_gate(self) -> None:
+        with self._reload_gate_lock:
+            self._reload_gate_depth = max(0, self._reload_gate_depth - 1)
+            if self._reload_gate_depth == 0:
+                self._reload_gate.clear()
+
+    def _schedule_deferred_reload(self, *, gate_already_held: bool = False) -> bool:
         with self._reload_deferred_lock:
             if (
                 self._reload_deferred_thread is not None
                 and self._reload_deferred_thread.is_alive()
             ):
-                return
+                return False
             thread = threading.Thread(
                 target=self._run_deferred_reload,
+                args=(gate_already_held,),
                 name="input-platform-reload",
                 daemon=True,
             )
             self._reload_deferred_thread = thread
             thread.start()
+            return True
 
-    def _run_deferred_reload(self) -> None:
+    def _run_deferred_reload(self, gate_already_held: bool = False) -> None:
+        if not gate_already_held:
+            self._enter_reload_gate()
         try:
             self._reload_config()
             self._emit_log("INFO", "Config reloaded.")
@@ -568,6 +735,7 @@ class ControllerDaemon:
                 current = threading.current_thread()
                 if self._reload_deferred_thread is current:
                     self._reload_deferred_thread = None
+            self._leave_reload_gate()
 
     def _reload_config(self, *, lock_timeout: float | None = None) -> None:
         """Rebuild the binder from disk after safely releasing held actions."""

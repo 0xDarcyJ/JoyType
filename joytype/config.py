@@ -36,11 +36,15 @@ PROFILE_LAYER_SEPARATOR = "::"
 @dataclass
 class MouseConfig:
     left_stick: str = "move"
-    right_stick: str = "scroll"
+    right_stick: str = "move"
     speed: int = 1200
     scroll_speed: int = 8
     acceleration: float = 1.4
-    click_button: Optional[Button] = Button.L3
+    click_buttons: tuple[Button, ...] = (Button.L3,)
+
+    @property
+    def click_button(self) -> Optional[Button]:
+        return self.click_buttons[0] if self.click_buttons else None
 
 
 @dataclass
@@ -197,6 +201,33 @@ def _parse_button_tuple(raw: Any, where: str) -> tuple[Button, ...]:
     return tuple(buttons)
 
 
+def _parse_mouse_click_buttons(raw: Any) -> tuple[Button, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        if raw.lower() in ("none", "off"):
+            return ()
+        tokens = [raw]
+    else:
+        _require(
+            isinstance(raw, list),
+            "mouse.click_button: must be a string or list of strings",
+        )
+        tokens = raw
+
+    buttons: list[Button] = []
+    for token in tokens:
+        _require(
+            isinstance(token, str),
+            "mouse.click_button: button names must be strings",
+        )
+        try:
+            buttons.append(parse_button(token))
+        except KeyError as exc:
+            raise ConfigError(f"mouse.click_button: {exc}") from exc
+    return tuple(buttons)
+
+
 # ---------------------------------------------------------------------------
 # Top-level loader
 # ---------------------------------------------------------------------------
@@ -220,17 +251,14 @@ def parse_config(data: dict, source: Optional[Path] = None) -> Config:
     # Mouse
     if mouse_raw := data.get("mouse"):
         _require(isinstance(mouse_raw, dict), "mouse must be a mapping")
-        click_tok = mouse_raw.get("click_button", "L3")
-        click_btn = None
-        if click_tok and str(click_tok).lower() not in ("none", "off"):
-            click_btn = parse_button(str(click_tok))
+        click_buttons = _parse_mouse_click_buttons(mouse_raw.get("click_button", "L3"))
         cfg.mouse = MouseConfig(
             left_stick=str(mouse_raw.get("left_stick", "move")).lower(),
-            right_stick=str(mouse_raw.get("right_stick", "scroll")).lower(),
+            right_stick=str(mouse_raw.get("right_stick", "move")).lower(),
             speed=int(mouse_raw.get("speed", 1200)),
             scroll_speed=int(mouse_raw.get("scroll_speed", 8)),
             acceleration=float(mouse_raw.get("acceleration", 1.4)),
-            click_button=click_btn,
+            click_buttons=click_buttons,
         )
 
     # Voice

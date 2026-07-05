@@ -9,12 +9,81 @@ Run:  python joytype_gui.py
 """
 from __future__ import annotations
 
+from ctypes import c_void_p
 import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
 import sys
+from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QColor, QIcon
+
+def _append_qtwebengine_chromium_flags(*flags: str) -> None:
+    current = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    tokens = current.split()
+    for flag in flags:
+        if flag not in tokens:
+            tokens.append(flag)
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(tokens)
+
+
+def _prepare_qtwebengine_runtime() -> None:
+    """Prepare QtWebEngine before importing PySide6."""
+    _append_qtwebengine_chromium_flags(
+        "--disable-pinch",
+        "--overscroll-history-navigation=0",
+    )
+    _prepare_frozen_qtwebengine_paths()
+
+
+def _prepare_frozen_qtwebengine_paths() -> None:
+    """Point QtWebEngine at PyInstaller's bundled helper resources."""
+    if not getattr(sys, "frozen", False):
+        return
+    if sys.platform == "darwin":
+        # The unsigned/ad-hoc macOS preview bundle needs this before PySide6
+        # imports, otherwise Chromium's helper sandbox can prevent rendering.
+        os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+    contents = Path(sys.executable).resolve().parent.parent
+    framework_roots = (
+        contents / "Frameworks" / "QtWebEngineCore.framework" / "Versions" / "A",
+        contents
+        / "Frameworks" / "PySide6" / "Qt" / "lib"
+        / "QtWebEngineCore.framework" / "Versions" / "A",
+    )
+    for qtwebengine in framework_roots:
+        helper = (
+            qtwebengine
+            / "Helpers"
+            / "QtWebEngineProcess.app"
+            / "Contents"
+            / "MacOS"
+            / "QtWebEngineProcess"
+        )
+        resources = qtwebengine / "Resources"
+        locales = resources / "qtwebengine_locales"
+        if helper.exists():
+            os.environ.setdefault("QTWEBENGINEPROCESS_PATH", str(helper))
+        if resources.exists():
+            os.environ.setdefault("QTWEBENGINE_RESOURCES_PATH", str(resources))
+        if locales.exists():
+            os.environ.setdefault("QTWEBENGINE_LOCALES_PATH", str(locales))
+        if helper.exists() and resources.exists():
+            break
+
+
+_prepare_qtwebengine_runtime()
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QCursor,
+    QGuiApplication,
+    QIcon,
+)
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebChannel import QWebChannel
 
@@ -50,10 +119,61 @@ def _action_label(a) -> str:
 
 # Resolve assets for both source and packaged runs. Bundled web assets
 # live under _MEIPASS; the writable runtime config is resolved by joytype.paths.
-BASE = jpaths.bundle_dir()
 CONFIG = jpaths.ensure_runtime_config_path()
-WEBUI = BASE / "webui" / "index.html"
-ICON = BASE / "assets" / "joytype.ico"
+WEBUI = jpaths.bundled_resource_path("webui/index.html")
+ICON = jpaths.bundled_resource_path("assets/joytype.ico")
+LOG_FILE = jpaths.runtime_log_file_path()
+WINDOWS_APP_ID = "0xDarcyJ.JoyType"
+
+
+def _set_windows_app_user_model_id(shell32=None) -> None:
+    """Give Windows a stable app identity so the taskbar uses JoyType's icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        if shell32 is None:
+            import ctypes
+
+            shell32 = ctypes.windll.shell32
+        shell32.SetCurrentProcessExplicitAppUserModelID(WINDOWS_APP_ID)
+    except Exception:
+        logging.getLogger("joytype.gui").debug(
+            "setting Windows AppUserModelID failed",
+            exc_info=True,
+        )
+
+
+def _should_hard_exit_after_qt_shutdown() -> bool:
+    """Frozen macOS builds skip Python atexit to avoid hidapi/IOKit crashes."""
+    return sys.platform == "darwin" and bool(getattr(sys, "frozen", False))
+
+
+def _hard_exit_after_logging_shutdown(exit_code: int = 0, exit_fn=os._exit) -> None:
+    logging.shutdown()
+    exit_fn(exit_code)
+
+
+def _configure_file_logging() -> None:
+    """Write runtime diagnostics somewhere users can inspect after smoke tests."""
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    root = logging.getLogger()
+    if any(
+        isinstance(handler, RotatingFileHandler)
+        and getattr(handler, "baseFilename", "") == str(LOG_FILE)
+        for handler in root.handlers
+    ):
+        return
+    handler = RotatingFileHandler(
+        LOG_FILE,
+        maxBytes=512 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    ))
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
 
 
 class Bridge(QObject):
@@ -67,10 +187,25 @@ class Bridge(QObject):
         super().__init__()
         self._d = daemon
         self._window = None  # set by main() so JS can drive the frameless window
+        self._window_drag_origin_global = None
+        self._window_drag_origin_pos = None
+        self._window_drag_timer = QTimer(self)
+        self._window_drag_timer.setInterval(16)
+        self._window_drag_timer.timeout.connect(self._tick_window_drag)
         daemon.on_status.append(self._on_status)
 
     @staticmethod
     def _status_dict(status: DaemonStatus) -> dict:
+        devices = []
+        for device in getattr(status, "devices", ()) or ():
+            devices.append({
+                "id": device.id,
+                "name": device.display_name,
+                "layout_id": device.layout_id,
+                "battery": device.battery,
+                "charging": device.charging,
+                "controls": list(device.controls),
+            })
         return {
             "connected": status.connected,
             "device": status.device_name,
@@ -81,6 +216,21 @@ class Bridge(QObject):
             "error": status.error,
             "controls": list(status.controls),
             "layout_id": status.layout_id,
+            "devices": devices,
+            "desktop_platform": getattr(status, "desktop_platform", ""),
+            "desktop_capabilities": list(
+                getattr(status, "desktop_capabilities", ()) or ()
+            ),
+            "permissions": [
+                {
+                    "id": perm.id,
+                    "label": perm.label,
+                    "granted": perm.granted,
+                    "required": perm.required,
+                    "detail": perm.detail,
+                }
+                for perm in (getattr(status, "permissions", ()) or ())
+            ],
         }
 
     def _current_controls(self) -> tuple[str, ...]:
@@ -100,7 +250,9 @@ class Bridge(QObject):
     def getStatus(self) -> str:
         """Current status, so JS can PULL it on connect (avoids the race where
         the daemon's first push fires before the web channel is ready)."""
-        return json.dumps(self._status_dict(self._d.status))
+        refresh = getattr(self._d, "refresh_status", None)
+        status = refresh() if callable(refresh) else self._d.status
+        return json.dumps(self._status_dict(status))
 
     @Slot(result=str)
     def getAppVersion(self) -> str:
@@ -132,8 +284,9 @@ class Bridge(QObject):
                 act = base.bindings.get(btn)
             out[name] = _action_label(act)
         out["STICK"] = "MOUSE" if self._current_stick_mode() == "move" else "—"
-        if Button.L3.value in controls and b.cfg.mouse.click_button == Button.L3:
-            out["L3"] = "MOUSE L"
+        for stick_click in (Button.L3, Button.R3):
+            if stick_click.value in controls and stick_click in b.cfg.mouse.click_buttons:
+                out[stick_click.value] = "MOUSE L"
         return json.dumps(out)
 
     @Slot(str)
@@ -285,18 +438,28 @@ class Bridge(QObject):
     def setMouseAcceleration(self, value: float) -> str:
         return self._write(config_writer.set_mouse_acceleration, value)
 
+    @staticmethod
+    def _process_stem_from_picker_path(path: str) -> str:
+        name = path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        return os.path.splitext(name)[0].lower()
+
+    @staticmethod
+    def _app_picker_config() -> tuple[str, str, str]:
+        if sys.platform == "darwin":
+            start_dir = "/Applications" if Path("/Applications").exists() else ""
+            return "Pick the application", start_dir, "Applications (*.app);;All files (*)"
+        return "Pick the application's .exe", "", "Programs (*.exe);;All files (*.*)"
+
     @Slot(result=str)
     def pickExe(self) -> str:
-        """Open a file dialog so the user picks an .exe; return its process
-        stem (e.g. C:\\...\\Code.exe -> 'code'), which is what match uses."""
+        """Open an app picker and return the process stem used by app matching."""
         from PySide6.QtWidgets import QFileDialog
+        title, start_dir, file_filter = self._app_picker_config()
         path, _ = QFileDialog.getOpenFileName(
-            self._window, "Pick the application's .exe", "",
-            "Programs (*.exe);;All files (*.*)")
+            self._window, title, start_dir, file_filter)
         if not path:
             return ""
-        import os
-        return os.path.splitext(os.path.basename(path))[0].lower()
+        return self._process_stem_from_picker_path(path)
 
     # --- frameless window controls (the web header replaces the OS title bar) ---
     @Slot()
@@ -311,11 +474,44 @@ class Bridge(QObject):
 
     @Slot()
     def dragWindow(self) -> None:
-        """Begin a native window move (called on header mousedown)."""
-        if self._window is not None:
-            handle = self._window.windowHandle()
-            if handle is not None:
-                handle.startSystemMove()
+        """Begin moving the frameless window from a WebEngine drag gesture."""
+        if self._window is None:
+            return
+        self._window_drag_origin_global = QCursor.pos()
+        self._window_drag_origin_pos = self._window.pos()
+        self._window_drag_timer.start()
+
+    @Slot()
+    def updateWindowDrag(self) -> None:
+        self._update_window_drag(require_left_button=False)
+
+    @Slot()
+    def endWindowDrag(self) -> None:
+        self._finish_window_drag()
+
+    def _tick_window_drag(self) -> None:
+        self._update_window_drag(require_left_button=True)
+
+    def _update_window_drag(self, *, require_left_button: bool) -> None:
+        if (
+            self._window is None
+            or self._window_drag_origin_global is None
+            or self._window_drag_origin_pos is None
+        ):
+            self._finish_window_drag()
+            return
+        if require_left_button and not (
+            QGuiApplication.mouseButtons() & Qt.MouseButton.LeftButton
+        ):
+            self._finish_window_drag()
+            return
+        delta = QCursor.pos() - self._window_drag_origin_global
+        self._window.move(self._window_drag_origin_pos + delta)
+
+    def _finish_window_drag(self) -> None:
+        self._window_drag_timer.stop()
+        self._window_drag_origin_global = None
+        self._window_drag_origin_pos = None
 
     @Slot()
     def start(self) -> None:
@@ -333,8 +529,106 @@ class InputPlatformWindow(QWebEngineView):
         super().__init__()
         self._close_lifecycle = close_lifecycle
 
+    def _lock_zoom_factor(self) -> None:
+        if self.zoomFactor() != 1.0:
+            self.setZoomFactor(1.0)
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.NativeGesture:
+            event.accept()
+            self._lock_zoom_factor()
+            return True
+        return super().event(event)
+
+    def wheelEvent(self, event) -> None:
+        zoom_modifier = (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.MetaModifier
+        )
+        if event.modifiers() & zoom_modifier:
+            event.accept()
+            self._lock_zoom_factor()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        zoom_modifier = (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.MetaModifier
+        )
+        if event.modifiers() & zoom_modifier and event.key() in (
+            Qt.Key.Key_0,
+            Qt.Key.Key_Equal,
+            Qt.Key.Key_Minus,
+            Qt.Key.Key_Plus,
+        ):
+            event.accept()
+            self._lock_zoom_factor()
+            return
+        super().keyPressEvent(event)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         self._close_lifecycle.handle_close(event, self.hide)
+
+
+class LoggingWebEnginePage(QWebEnginePage):
+    """Mirror web console diagnostics into JoyType's runtime log."""
+
+    def javaScriptConsoleMessage(self, level, message, line_number, source_id) -> None:
+        logging.getLogger("joytype.gui.web").info(
+            "console[%s] %s:%s %s",
+            getattr(level, "name", str(level)),
+            source_id,
+            line_number,
+            message,
+        )
+
+
+def _apply_macos_rounded_window(view: QWebEngineView, log: logging.Logger) -> None:
+    """Use AppKit layer clipping so macOS corners stay anti-aliased."""
+    if sys.platform != "darwin":
+        return
+    try:
+        import AppKit  # type: ignore[import-not-found]
+        import objc  # type: ignore[import-not-found]
+    except Exception:
+        log.debug("macOS rounded layer unavailable", exc_info=True)
+        return
+
+    try:
+        ns_obj = objc.objc_object(c_void_p=int(view.winId()))
+        if hasattr(ns_obj, "contentView"):
+            ns_window = ns_obj
+            content_view = ns_window.contentView()
+        else:
+            content_view = ns_obj
+            ns_window = content_view.window()
+
+        ns_window.setOpaque_(False)
+        ns_window.setBackgroundColor_(AppKit.NSColor.clearColor())
+        ns_window.setHasShadow_(True)
+
+        content_view.setWantsLayer_(True)
+        layer = content_view.layer()
+        if layer is None:
+            return
+        layer.setCornerRadius_(16.0)
+        layer.setMasksToBounds_(True)
+        layer.setContentsScale_(view.devicePixelRatioF())
+    except Exception:
+        log.debug("applying macOS rounded layer failed", exc_info=True)
+
+
+def _load_webui(view: QWebEngineView, log: logging.Logger) -> None:
+    """Load bundled HTML with an explicit base URL for relative assets."""
+    try:
+        html = WEBUI.read_text(encoding="utf-8")
+    except OSError:
+        log.exception("reading webui failed; falling back to file URL")
+        view.setUrl(QUrl.fromLocalFile(str(WEBUI)))
+        return
+    base_url = QUrl.fromLocalFile(str(WEBUI.parent) + os.sep)
+    view.setHtml(html, base_url)
 
 
 class TrayPresenter(QObject):
@@ -367,6 +661,9 @@ class TrayPresenter(QObject):
 
 
 def main() -> int:
+    _configure_file_logging()
+    log = logging.getLogger("joytype.gui")
+    _set_windows_app_user_model_id()
     app = QApplication(sys.argv)
     app.setApplicationName("JoyType")
     app.setQuitOnLastWindowClosed(False)
@@ -375,7 +672,33 @@ def main() -> int:
 
     daemon = ControllerDaemon(CONFIG)
     bridge = Bridge(daemon)
-
+    daemon.on_log.append(
+        lambda level, message: log.log(
+            getattr(logging, str(level).upper(), logging.INFO),
+            "daemon: %s",
+            message,
+        )
+    )
+    daemon.on_button_event.append(
+        lambda ev: log.info(
+            "button %s %s",
+            ev.button.value,
+            "DOWN" if ev.pressed else "UP",
+        )
+    )
+    log.info("JoyType %s starting from %s", __version__, sys.executable)
+    log.info("config path: %s", CONFIG)
+    log.info("webui path: %s exists=%s", WEBUI, WEBUI.exists())
+    log.info("desktop platform: %s", daemon.desktop.platform_id)
+    permissions = daemon.desktop.permission_status()
+    for perm in permissions:
+        log.info(
+            "permission %s granted=%s required=%s detail=%s",
+            perm.id,
+            perm.granted,
+            perm.required,
+            perm.detail,
+        )
     icon = QIcon(str(ICON)) if ICON.exists() else QIcon()
     tray = QSystemTrayIcon(icon)
     tray.setToolTip("JoyType")
@@ -391,12 +714,22 @@ def main() -> int:
     tray.setContextMenu(menu)
     tray.setVisible(True)
 
+    daemon_stopped = False
+
+    def stop_daemon_once() -> None:
+        nonlocal daemon_stopped
+        if daemon_stopped:
+            return
+        daemon_stopped = True
+        daemon.stop()
+
     close_lifecycle = CloseToTrayController(
         "JoyType",
-        on_real_close=daemon.stop,
+        on_real_close=stop_daemon_once,
     )
 
     view = InputPlatformWindow(close_lifecycle)
+    view.setPage(LoggingWebEnginePage(view))
     view.setWindowTitle("JoyType")
     if ICON.exists():
         view.setWindowIcon(icon)
@@ -419,19 +752,60 @@ def main() -> int:
     channel = QWebChannel()
     channel.registerObject("bridge", bridge)
     view.page().setWebChannel(channel)
-    view.setUrl(QUrl.fromLocalFile(str(WEBUI)))
+    view.loadStarted.connect(lambda: log.info("webui load started: %s", WEBUI))
+    view.loadFinished.connect(
+        lambda ok: log.info("webui load finished ok=%s url=%s", ok, view.url().toString())
+    )
+    _load_webui(view, log)
     view.show()
+    if sys.platform == "darwin":
+        QTimer.singleShot(0, lambda: _apply_macos_rounded_window(view, log))
 
     def show_and_raise() -> None:
         view.showNormal() if view.isMinimized() else view.show()
         view.raise_()
         view.activateWindow()
 
-    def quit_from_tray() -> None:
+    shutdown_started = False
+
+    def perform_shutdown() -> None:
+        nonlocal shutdown_started
+        if shutdown_started:
+            return
+        shutdown_started = True
         close_lifecycle.request_real_close()
-        tray.hide()
-        view.close()
+        log.info("JoyType shutdown requested")
+        try:
+            stop_daemon_once()
+        except Exception:
+            log.exception("stopping daemon during shutdown failed")
+        try:
+            bridge.endWindowDrag()
+        except Exception:
+            log.debug("ending window drag during shutdown failed", exc_info=True)
+        try:
+            tray.hide()
+            tray.setVisible(False)
+        except RuntimeError:
+            pass
+        try:
+            view.close()
+        except RuntimeError:
+            pass
+
+    def finish_process_exit() -> None:
+        if _should_hard_exit_after_qt_shutdown():
+            log.info("using macOS frozen hard exit after graceful shutdown")
+            _hard_exit_after_logging_shutdown(0)
+
+    def quit_from_tray() -> None:
+        perform_shutdown()
+        finish_process_exit()
         app.quit()
+
+    def on_about_to_quit() -> None:
+        perform_shutdown()
+        finish_process_exit()
 
     def on_tray_activated(reason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
@@ -444,6 +818,7 @@ def main() -> int:
     act_reload.triggered.connect(daemon.reload_config)
     act_quit.triggered.connect(quit_from_tray)
     tray.activated.connect(on_tray_activated)
+    app.aboutToQuit.connect(on_about_to_quit)
 
     tray_presenter = TrayPresenter(tray, act_start, act_stop)
     bridge.statusChanged.connect(tray_presenter.apply_status_json)
@@ -453,7 +828,7 @@ def main() -> int:
     try:
         return app.exec()
     finally:
-        daemon.stop()
+        stop_daemon_once()
 
 
 if __name__ == "__main__":

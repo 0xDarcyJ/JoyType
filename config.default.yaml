@@ -1,6 +1,6 @@
 # ============================================================================
 # JoyType default configuration
-# Nintendo controller -> dictation/coding input controller
+# Nintendo controller -> desktop input controller
 #
 # Edit this file while JoyType is running; use the tray/menu reload command
 # or restart to apply changes without re-pairing the controller.
@@ -13,19 +13,19 @@ poll_hz: 0                # 0 = read as fast as the device sends reports
 keep_alive_s: 20          # 0 = off; while connected, poke Joy-Con every N seconds
 
 # --- Mouse control (stick -> pointer) ---------------------------------------
-# On Joy-Con L the (only) analog stick is the LEFT stick, so left_stick drives
-# the cursor. right_stick is inactive on a lone Joy-Con L (no right stick).
+# On a single Joy-Con, the analog stick maps to that side's stick slot. Keep
+# both slots in pointer mode so either Joy-Con L or Joy-Con R can drive the
+# cursor when used alone or together.
 mouse:
   left_stick: move        # move | off   (Joy-Con L analog stick -> cursor)
-  right_stick: scroll     # scroll | move | off   (inactive on Joy-Con L)
+  right_stick: move       # scroll | move | off   (Joy-Con R analog stick -> cursor)
   speed: 2500             # max pixels/second at full deflection
   scroll_speed: 8         # notches/second at full deflection
   acceleration: 2.5       # 1.0 = linear; the stick_curve already eases small moves
-  click_button: L3        # which pad press acts as left click (L3/R3/None)
+  click_button: [L3, R3]  # which pad press acts as left click (L3/R3/None)
 
 # --- Voice dictation --------------------------------------------------------
-# These MUST match the hotkeys set in your dictation tool (智谱: 长按模式 +
-# 免按模式).
+# These MUST match the hotkeys set in your dictation tool.
 #   ZL (left trigger) = push-to-talk: JoyType HOLDS hold_hotkey down while ZL is
 #                       held, releases on let-go   ->  {voice: true}
 #                       Because it is HELD, hold_hotkey must NOT contain Alt - a
@@ -33,12 +33,12 @@ mouse:
 #   L  (left button)  = latching toggle: TAPS toggle_hotkey each press
 #                       ->  {voice_toggle: true}
 #                       A quick tap may briefly contain Alt without latching the
-#                       menu, so matching 智谱's 左Ctrl+左Alt+F8 is fine here.
+#                       menu, so a short LeftCtrl+LeftAlt+F8 toggle is fine here.
 # A lost release can never jam the keyboard: the daemon force-releases the chord
 # on disconnect/shutdown (see VoiceAction.panic_release).
 voice:
-  hold_hotkey: [lshift, lctrl, f8]     # 长按模式 (PTT)  - ZL holds this
-  toggle_hotkey: [lctrl, lalt, f8]     # 免按模式 (toggle) - L taps this
+  hold_hotkey: [lshift, lctrl, f8]     # push-to-talk - ZL holds this
+  toggle_hotkey: [lctrl, lalt, f8]     # toggle dictation - L taps this
 
 # --- Haptic feedback --------------------------------------------------------
 haptics:
@@ -60,18 +60,28 @@ haptics:
 profiles:
 
   default:
-    # The ONE base layer - tuned for Joy-Con L (the primary controller).
-    # Applies in every window. Only the 11 physical Joy-Con L buttons are
-    # mapped; the rest stay unset.
+    # The ONE base layer - tuned for single Joy-Con use on either side.
+    # Applies in every window. Both Joy-Con L and Joy-Con R get conservative
+    # starter bindings so local smoke tests work with either controller.
     bindings:
       # Voice - the two dictation shortcuts you configured in your voice IME.
-      ZL: {voice: true}                     # 长按说话 hold=talk (LShift+LCtrl+F8)
-      L: {voice_toggle: true}               # 免按 toggle on/off (LCtrl+LAlt+F8)
-      # High-frequency coding keys.
+      ZL: {voice: true}                     # push-to-talk (LShift+LCtrl+F8)
+      L: {voice_toggle: true}               # toggle on/off (LCtrl+LAlt+F8)
+      ZR: {voice: true}                     # same push-to-talk on Joy-Con R
+      R: {voice_toggle: true}               # same toggle on Joy-Con R
+      # Shared desktop starter keys for first-run smoke on either Joy-Con side.
       MINUS: {key: enter}                   # SEND message (per-app profiles override)
-      # L3 (press the stick in) = LEFT MOUSE BUTTON; see mouse.click_button.
-      # The left analog stick now moves the cursor. (Rebind tab elsewhere via the
-      # GUI if you want it back.)
+      CAPTURE: {key: escape}
+      PLUS: {key: tab}
+      HOME: {key: escape}
+      # Face buttons mirror arrow-key direction by physical position.
+      X: {key: up}
+      B: {key: down}
+      Y: {key: left}
+      A: {key: right}
+      # L3/R3 (press the stick in) = LEFT MOUSE BUTTON; see mouse.click_button.
+      # The analog sticks now move the cursor. (Rebind tab elsewhere via the GUI
+      # if you want it back.)
       # D-pad as arrow keys.
       UP: {key: up}
       DOWN: {key: down}
@@ -79,6 +89,8 @@ profiles:
       RIGHT: {key: right}
       LEFT_SL: {hotkey: [alt, tab]}         # window forward
       LEFT_SR: {hotkey: [shift, alt, tab]}  # window reverse
+      RIGHT_SL: {hotkey: [alt, tab]}        # window forward
+      RIGHT_SR: {hotkey: [shift, alt, tab]} # window reverse
 
     # ---- Per-app overrides --------------------------------------------------
     # Each override inherits every unlisted button from the base layer above.

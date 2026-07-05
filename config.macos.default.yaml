@@ -1,0 +1,76 @@
+# ============================================================================
+# JoyType macOS default configuration
+# Nintendo controller -> macOS input controller
+#
+# Edit this file while JoyType is running; use the tray/menu reload command
+# or restart to apply changes without re-pairing the controller.
+# ============================================================================
+
+# --- Global input tuning ----------------------------------------------------
+deadzone: 0.15
+stick_curve: exponential
+poll_hz: 0
+keep_alive_s: 20
+
+# --- Mouse control (stick -> pointer) ---------------------------------------
+# The macOS starter profile works with either single Joy-Con. R3 stays first
+# for right-side controller ergonomics, and L3 works for left-side smoke.
+mouse:
+  left_stick: move
+  right_stick: move
+  speed: 2500
+  scroll_speed: 8
+  acceleration: 2.5
+  click_button: [R3, L3]
+
+# --- Voice dictation --------------------------------------------------------
+# These are user-configurable hotkeys for the dictation tool. They are not
+# macOS system defaults; keep them aligned with the user's dictation app.
+voice:
+  hold_hotkey: [lshift, lctrl, f8]
+  toggle_hotkey: [lctrl, lalt, f8]
+
+# --- Haptic feedback --------------------------------------------------------
+haptics:
+  click: [ZL, L, LEFT_SL, LEFT_SR, L3, MINUS, CAPTURE, UP, DOWN, LEFT, RIGHT, A, B, X, Y, ZR, R, RIGHT_SL, RIGHT_SR, R3, PLUS, HOME]
+  strength: medium
+
+# --- Key bindings -----------------------------------------------------------
+# macOS differs from Windows:
+# - app/window switcher uses Command+Tab, not Alt+Tab
+# - copy/paste use Command+C/V, not Ctrl+C/V
+# - A/B/X/Y keep the macOS smoke-test editing actions
+# - both Joy-Con sides include starter actions for first-run testing
+profiles:
+
+  default:
+    bindings:
+      # Voice.
+      ZL: {voice: true}
+      L: {voice_toggle: true}
+      ZR: {voice: true}
+      R: {voice_toggle: true}
+
+      # Shared starter keys for first-run smoke on either Joy-Con side.
+      MINUS: {key: enter}
+      CAPTURE: {key: escape}
+      PLUS: {key: tab}
+      HOME: {key: escape}
+      A: {key: enter}
+      B: {key: escape}
+      X: {hotkey: [cmd, c]}
+      Y: {hotkey: [cmd, v]}
+
+      # D-pad as arrow keys for Joy-Con L.
+      UP: {key: up}
+      DOWN: {key: down}
+      LEFT: {key: left}
+      RIGHT: {key: right}
+
+      # macOS app/window switcher.
+      LEFT_SL: {hotkey: [cmd, tab]}
+      LEFT_SR: {hotkey: [shift, cmd, tab]}
+      RIGHT_SL: {hotkey: [cmd, tab]}
+      RIGHT_SR: {hotkey: [shift, cmd, tab]}
+
+    overrides: {}

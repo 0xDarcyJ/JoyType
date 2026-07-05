@@ -1,4 +1,4 @@
-"""Joy-Con connection diagnostics for Windows Bluetooth/HID issues.
+"""Joy-Con connection diagnostics for Bluetooth/HID issues.
 
 Run this while the controller is in the "JoyType cannot connect" state:
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Iterable
@@ -151,12 +152,34 @@ def analyze_pnp_lines(lines: Iterable[str]) -> PnpSnapshot:
     )
 
 
+def _platform_name(platform_id: str) -> str:
+    if platform_id == "darwin":
+        return "macOS"
+    if platform_id.startswith("linux"):
+        return "Linux"
+    return "Windows"
+
+
+def _bluetooth_settings_name(platform_id: str) -> str:
+    if platform_id == "darwin":
+        return "macOS Bluetooth settings"
+    if platform_id.startswith("linux"):
+        return "Bluetooth settings"
+    return "Windows Bluetooth settings"
+
+
 def classify_probe(
-    stats: ProbeStats, pnp: PnpSnapshot | None = None
+    stats: ProbeStats,
+    pnp: PnpSnapshot | None = None,
+    *,
+    platform_id: str = "win32",
 ) -> Diagnosis:
     """Turn raw probe counters into a field-debuggable verdict."""
+    platform_name = _platform_name(platform_id)
+    bluetooth_settings = _bluetooth_settings_name(platform_id)
     if (
         stats.devices_found == 0
+        and platform_name == "Windows"
         and pnp is not None
         and pnp.has_joycon_pairing
         and not pnp.has_hid_game_controller
@@ -177,13 +200,12 @@ def classify_probe(
         return Diagnosis(
             code="no_hid_device",
             message=(
-                "Windows is not exposing an awake Joy-Con as a supported HID "
+                f"{platform_name} is not exposing an awake Joy-Con as a supported HID "
                 "device to JoyType."
             ),
             next_step=(
-                "Wake the Joy-Con. If Windows still shows it as paired but not "
-                "connected, remove it in Windows Bluetooth settings and pair "
-                "it again."
+                f"Wake the Joy-Con. If {bluetooth_settings} still shows it as "
+                f"paired but not connected, remove it there and pair it again."
             ),
         )
     if stats.open_attempted and not stats.open_ok:
@@ -203,7 +225,7 @@ def classify_probe(
         return Diagnosis(
             code="streaming",
             message=(
-                "JoyType is receiving Joy-Con input reports from Windows HID."
+                f"JoyType is receiving Joy-Con input reports from {platform_name} HID."
             ),
             next_step=(
                 "If the app still says disconnected, focus on the JoyType daemon "
@@ -242,7 +264,7 @@ def classify_probe(
                 f"initialization handshake. Error: {stats.error}"
             ),
             next_step=(
-                "This points below the app UI and above Windows pairing: HID "
+                f"This points below the app UI and above {platform_name} pairing: HID "
                 "write/init is failing."
             ),
         )
@@ -254,7 +276,7 @@ def classify_probe(
         ),
         next_step=(
             "Press a Joy-Con button during the probe; if it stays silent, treat "
-            "this as a Windows Bluetooth/HID reconnect problem."
+            f"this as a {platform_name} Bluetooth/HID reconnect problem."
         ),
     )
 
@@ -488,10 +510,14 @@ def main(argv: list[str] | None = None) -> int:
         init=not args.no_init,
         haptic_click=args.haptic_click,
     )
-    pnp_lines = [] if args.skip_pnp else _windows_pnp_lines()
+    platform_id = sys.platform
+    pnp_supported = os.name == "nt"
+    skip_pnp = args.skip_pnp or not pnp_supported
+    pnp_lines = [] if skip_pnp else _windows_pnp_lines()
     diagnosis = classify_probe(
         stats,
-        None if args.skip_pnp else analyze_pnp_lines(pnp_lines),
+        None if skip_pnp else analyze_pnp_lines(pnp_lines),
+        platform_id=platform_id,
     )
     probe_lines = [
         f"devices_found={stats.devices_found}",
@@ -524,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         probe_lines,
     )
 
-    if not args.skip_pnp:
+    if not skip_pnp:
         _print_section("Windows PnP snapshot", pnp_lines)
 
     return 0 if diagnosis.code == "streaming" else 1

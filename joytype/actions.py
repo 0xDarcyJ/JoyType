@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Optional
 
 from .config import ConfigError, _parse_hotkey  # noqa: F401 (re-exported helper)
-from .desktop import DesktopAdapter, KeyChord, WindowsDesktopAdapter
+from .desktop import DesktopAdapter, KeyChord, create_desktop_adapter
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +61,14 @@ class KeyAction(Action):
     key: str
 
     def on_press(self, ctx: "ActionContext") -> None:
-        ctx.desktop.tap_key(ctx.desktop.resolve_key(self.key))
+        native_key = ctx.desktop.resolve_key(self.key)
+        log.info(
+            "key action tap key=%s native=%s platform=%s",
+            self.key,
+            native_key,
+            getattr(ctx.desktop, "platform_id", ""),
+        )
+        ctx.desktop.tap_key(native_key)
 
 
 @dataclass
@@ -71,27 +78,35 @@ class ChordAction(Action):
     chord: KeyChord
 
     def on_press(self, ctx: "ActionContext") -> None:
-        ctx.desktop.tap_chord(self.chord.native_keys(ctx.desktop))
+        native_keys = self.chord.native_keys(ctx.desktop)
+        log.info(
+            "chord action tap chord=%s native=%s platform=%s",
+            "+".join(self.chord.tokens),
+            native_keys,
+            getattr(ctx.desktop, "platform_id", ""),
+        )
+        ctx.desktop.tap_chord(native_keys)
 
 
 @dataclass
 class AltTabAction(Action):
-    """Show the Windows Alt+Tab switcher and commit after input settles.
+    """Show the OS window/app switcher and commit after input settles.
 
     The UI still exposes this as a plain KEYBOARD chord (`ALT+TAB` or
-    `SHIFT+ALT+TAB`). Internally it needs Windows-switcher semantics: keep Alt
-    held across repeated presses so the candidate window strip stays visible,
-    tap Tab for each press, then release Alt shortly after the last press.
+    `SHIFT+ALT+TAB` on Windows, `CMD+TAB` or `SHIFT+CMD+TAB` on macOS).
+    Internally it needs switcher semantics: keep the platform modifier held
+    across repeated presses so the candidate strip stays visible, tap Tab for
+    each press, then release the modifier shortly after the last press.
     """
 
     forward: bool = True
     commit_ms: int = 800
-    alt_token: str = "alt"
+    modifier_token: str = "alt"
     shift_token: str = "shift"
     tab_token: str = "tab"
 
-    _alt_down: ClassVar[bool] = False
-    _held_alt_token: ClassVar[Optional[str]] = None
+    _modifier_down: ClassVar[bool] = False
+    _held_modifier_token: ClassVar[Optional[str]] = None
     _held_desktop: ClassVar[Optional[DesktopAdapter]] = None
     _timer: ClassVar[Optional[threading.Timer]] = None
     _lock: ClassVar[threading.Lock] = threading.Lock()
@@ -99,10 +114,10 @@ class AltTabAction(Action):
     def on_press(self, ctx: "ActionContext") -> None:
         cls = AltTabAction
         with cls._lock:
-            if not cls._alt_down:
-                ctx.desktop.press_key(ctx.desktop.resolve_key(self.alt_token))
-                cls._alt_down = True
-                cls._held_alt_token = self.alt_token
+            if not cls._modifier_down:
+                ctx.desktop.press_key(ctx.desktop.resolve_key(self.modifier_token))
+                cls._modifier_down = True
+                cls._held_modifier_token = self.modifier_token
                 cls._held_desktop = ctx.desktop
             if self.forward:
                 ctx.desktop.tap_key(ctx.desktop.resolve_key(self.tab_token))
@@ -128,14 +143,14 @@ class AltTabAction(Action):
         cls = AltTabAction
         with cls._lock:
             cls._timer = None
-            if cls._alt_down:
+            if cls._modifier_down:
                 desktop = cls._held_desktop or ActionContext().desktop
-                token = cls._held_alt_token or "alt"
+                token = cls._held_modifier_token or "alt"
                 try:
                     desktop.release_key(desktop.resolve_key(token))
                 finally:
-                    cls._alt_down = False
-                    cls._held_alt_token = None
+                    cls._modifier_down = False
+                    cls._held_modifier_token = None
                     cls._held_desktop = None
 
     def panic_release(self, ctx: "ActionContext | None" = None) -> None:
@@ -144,18 +159,31 @@ class AltTabAction(Action):
             if cls._timer is not None:
                 cls._timer.cancel()
                 cls._timer = None
-            if cls._alt_down:
+            if cls._modifier_down:
                 desktop = (
                     cls._held_desktop
                     or (ctx.desktop if ctx is not None else ActionContext().desktop)
                 )
-                token = cls._held_alt_token or self.alt_token
+                token = cls._held_modifier_token or self.modifier_token
                 try:
                     desktop.release_key(desktop.resolve_key(token))
                 finally:
-                    cls._alt_down = False
-                    cls._held_alt_token = None
+                    cls._modifier_down = False
+                    cls._held_modifier_token = None
                     cls._held_desktop = None
+
+
+@dataclass
+class WindowSwitchAction(Action):
+    """Switch foreground apps through the platform adapter when available."""
+
+    forward: bool = True
+
+    def on_press(self, ctx: "ActionContext") -> None:
+        switch_window = getattr(ctx.desktop, "switch_window", None)
+        if not callable(switch_window):
+            return
+        switch_window(self.forward)
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +270,7 @@ class VoiceAction(Action):
 class ActionContext:
     """Per-dispatch context object passed to every action call."""
 
-    desktop: DesktopAdapter = field(default_factory=WindowsDesktopAdapter)
+    desktop: DesktopAdapter = field(default_factory=lambda: create_desktop_adapter())
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +278,7 @@ class ActionContext:
 # ---------------------------------------------------------------------------
 
 def _default_desktop(desktop: DesktopAdapter | None) -> DesktopAdapter:
-    return desktop or WindowsDesktopAdapter()
+    return desktop or create_desktop_adapter()
 
 
 def _normalize_key(token: Any) -> str:
@@ -298,9 +326,11 @@ def _action_from_dict(
     if "hotkey" in raw:
         chord = _parse_hotkey(raw["hotkey"], where)
         native_keys = _validate_chord(chord, desktop, where)
-        alt_tab = _alt_tab_action_from_hotkey(chord, native_keys, desktop)
-        if alt_tab is not None:
-            return alt_tab
+        window_switcher = _window_switcher_action_from_hotkey(
+            chord, native_keys, desktop
+        )
+        if window_switcher is not None:
+            return window_switcher
         if len(chord.tokens) == 1:
             return KeyAction(key=chord.tokens[0])
         return ChordAction(chord=chord)
@@ -323,29 +353,53 @@ def _action_from_dict(
     raise ConfigError(f"{where}: action dict has no recognized key. Got: {sorted(keys)}")
 
 
-def _alt_tab_action_from_hotkey(
+def _window_switcher_action_from_hotkey(
     chord: KeyChord, native_keys: list[int], desktop: DesktopAdapter
-) -> Optional[AltTabAction]:
-    """Map ALT+TAB chords to Windows switcher semantics."""
+) -> Optional[Action]:
+    """Map platform window-switcher chords to delayed commit semantics."""
     try:
         tab_vk = desktop.resolve_key("tab")
     except KeyError:
         return None
-    alt_vks = _resolve_supported(
-        desktop, ("alt", "lalt", "ralt", "menu", "lmenu", "rmenu")
-    )
+    if getattr(desktop, "platform_id", "") == "darwin":
+        modifier_tokens = (
+            "cmd",
+            "command",
+            "meta",
+            "super",
+            "win",
+            "lcmd",
+            "lcommand",
+            "lwin",
+            "rcmd",
+            "rcommand",
+            "rwin",
+        )
+    else:
+        modifier_tokens = ("alt", "lalt", "ralt", "menu", "lmenu", "rmenu")
+    modifier_vks = _resolve_supported(desktop, modifier_tokens)
     shift_vks = _resolve_supported(desktop, ("shift", "lshift", "rshift"))
     if native_keys.count(tab_vk) != 1:
         return None
-    alts = [token for token, vk in zip(chord.tokens, native_keys) if vk in alt_vks]
+    modifiers = [
+        token for token, vk in zip(chord.tokens, native_keys) if vk in modifier_vks
+    ]
     shifts = [token for token, vk in zip(chord.tokens, native_keys) if vk in shift_vks]
-    allowed = alt_vks | shift_vks | {tab_vk}
-    if len(alts) != 1 or any(vk not in allowed for vk in native_keys):
+    allowed = modifier_vks | shift_vks | {tab_vk}
+    if len(modifiers) != 1 or any(vk not in allowed for vk in native_keys):
         return None
     if len(native_keys) == 2 and not shifts:
-        return AltTabAction(forward=True, alt_token=alts[0])
+        if getattr(desktop, "platform_id", "") == "darwin":
+            return WindowSwitchAction(forward=True)
+        return AltTabAction(forward=True, modifier_token=modifiers[0])
     if len(native_keys) == 3 and len(shifts) == 1:
-        return AltTabAction(forward=False, alt_token=alts[0], shift_token=shifts[0])
+        if getattr(desktop, "platform_id", "") == "darwin":
+            return WindowSwitchAction(forward=False)
+        return AltTabAction(
+            forward=False,
+            modifier_token=modifiers[0],
+            shift_token=shifts[0],
+        )
     return None
 
 

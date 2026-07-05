@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from .state import Button, ControllerState, StickState
 
@@ -236,6 +236,7 @@ SUBCMD_ENABLE_VIBRATION = 0x48  # arg 0x01 enables Joy-Con vibration
 # all 4 LEDs forever (the "unassigned / connecting" animation).
 SUBCMD_SET_PLAYER_LIGHTS = 0x30
 SUBCMD_ARG_PLAYER_1 = 0x01
+PLAYER_LIGHT_SET_ATTEMPTS = 3
 OUTPUT_REPORT_LEN = 49
 RUMBLE_NEUTRAL = bytes([0x00, 0x01, 0x40, 0x40] * 2)
 RUMBLE_CLICK_PULSES = {
@@ -257,7 +258,7 @@ def _send_subcommand(device, subcmd_id: int, subcmd_arg: int,
     buf = bytearray(OUTPUT_REPORT_LEN)
     buf[0] = OUTPUT_REPORT_RUMBLE_AND_SUBCMD
     buf[1] = packet_num & 0x0F
-    # bytes [2:10] rumble already zeroed by bytearray()
+    buf[2:10] = RUMBLE_NEUTRAL
     buf[10] = subcmd_id
     buf[11] = subcmd_arg
     written = device.write(bytes(buf))
@@ -316,15 +317,23 @@ def initialize_controller(device, *, packet_num: int = 0,
 
     # Fix a steady player-1 LED so the controller stops cycling all 4 LEDs.
     # Cosmetic, so a failure here must not break init.
-    time.sleep(SUBCOMMAND_SETTLE_S)
-    try:
-        send(SUBCMD_SET_PLAYER_LIGHTS, SUBCMD_ARG_PLAYER_1)
-        log.debug("Sent SET_PLAYER_LIGHTS (LED 1 solid)")
-    except OSError:
-        log.debug("SET_PLAYER_LIGHTS failed (non-fatal)", exc_info=True)
+    led_write_count = 0
+    for _ in range(PLAYER_LIGHT_SET_ATTEMPTS):
+        time.sleep(SUBCOMMAND_SETTLE_S)
+        try:
+            send(SUBCMD_SET_PLAYER_LIGHTS, SUBCMD_ARG_PLAYER_1)
+            led_write_count += 1
+        except OSError:
+            log.debug("SET_PLAYER_LIGHTS failed (non-fatal)", exc_info=True)
+    if led_write_count:
+        log.debug(
+            "Sent SET_PLAYER_LIGHTS (LED 1 solid, %d writes)",
+            led_write_count,
+        )
 
     buf = bytearray(OUTPUT_REPORT_LEN)
     buf[0] = OUTPUT_REPORT_RUMBLE_AND_SUBCMD
+    buf[2:10] = RUMBLE_NEUTRAL
     buf[1] = report_mode_packet_num
     buf[10] = SUBCMD_SET_REPORT_MODE
     buf[11] = SUBCMD_ARG_FULL_REPORT
@@ -415,6 +424,7 @@ def read_states(
     product_id: int = JOYCON_L_PRODUCT_ID,
     deadzone: float = 0.15,
     curve: str = "exponential",
+    should_stop: Callable[[], bool] | None = None,
 ) -> Iterator[ControllerState]:
     """Yield parsed :class:`ControllerState` objects forever.
 
@@ -438,12 +448,13 @@ def read_states(
     center_r = (0.0, 0.0)
     calibrated = False
 
-    while True:
+    while not (should_stop and should_stop()):
         try:
             raw = device.read(report_len)
         except OSError as exc:
             raise ConnectionError(f"Controller read failed: {exc}") from exc
         if not raw:
+            time.sleep(0.002)
             continue
         state = parse_report(bytes(raw), product_id=product_id)
         if state is None:

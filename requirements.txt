@@ -13,5 +13,10 @@ ruamel.yaml>=0.18
 # GUI host (PySide6 QtWebEngine). Used by joytype_gui.py.
 PySide6>=6.5
 
+# macOS desktop automation through Quartz, AppKit, and ApplicationServices.
+pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices>=10.0; sys_platform == "darwin"
+
 # Build-only: needed to produce JoyType.exe via build_exe.bat, NOT at runtime.
 # pyinstaller>=6.0

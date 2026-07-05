@@ -1,0 +1,291 @@
+{
+  "version": 1,
+  "platforms": {
+    "default": {
+      "source": "config.default.yaml",
+      "profiles": {
+        "default": {
+          "name": "default",
+          "displayName": "default",
+          "base": null,
+          "isBase": true,
+          "isOverride": false,
+          "isDefault": true,
+          "match": null,
+          "bindings": {
+            "ZL": {
+              "voice": true
+            },
+            "L": {
+              "voice_toggle": true
+            },
+            "ZR": {
+              "voice": true
+            },
+            "R": {
+              "voice_toggle": true
+            },
+            "MINUS": {
+              "key": "enter"
+            },
+            "CAPTURE": {
+              "key": "escape"
+            },
+            "PLUS": {
+              "key": "tab"
+            },
+            "HOME": {
+              "key": "escape"
+            },
+            "X": {
+              "key": "up"
+            },
+            "B": {
+              "key": "down"
+            },
+            "Y": {
+              "key": "left"
+            },
+            "A": {
+              "key": "right"
+            },
+            "UP": {
+              "key": "up"
+            },
+            "DOWN": {
+              "key": "down"
+            },
+            "LEFT": {
+              "key": "left"
+            },
+            "RIGHT": {
+              "key": "right"
+            },
+            "LEFT_SL": {
+              "hotkey": [
+                "alt",
+                "tab"
+              ]
+            },
+            "LEFT_SR": {
+              "hotkey": [
+                "shift",
+                "alt",
+                "tab"
+              ]
+            },
+            "RIGHT_SL": {
+              "hotkey": [
+                "alt",
+                "tab"
+              ]
+            },
+            "RIGHT_SR": {
+              "hotkey": [
+                "shift",
+                "alt",
+                "tab"
+              ]
+            }
+          }
+        }
+      },
+      "voice": {
+        "hold": [
+          "lshift",
+          "lctrl",
+          "f8"
+        ],
+        "toggle": [
+          "lctrl",
+          "lalt",
+          "f8"
+        ]
+      },
+      "mouse": {
+        "left_stick": "move",
+        "right_stick": "move",
+        "speed": 2500,
+        "scroll_speed": 8,
+        "acceleration": 2.5,
+        "click_button": [
+          "L3",
+          "R3"
+        ]
+      },
+      "haptics": {
+        "click": [
+          "ZL",
+          "L",
+          "LEFT_SL",
+          "LEFT_SR",
+          "L3",
+          "MINUS",
+          "CAPTURE",
+          "UP",
+          "DOWN",
+          "LEFT",
+          "RIGHT",
+          "A",
+          "B",
+          "X",
+          "Y",
+          "ZR",
+          "R",
+          "RIGHT_SL",
+          "RIGHT_SR",
+          "R3",
+          "PLUS",
+          "HOME"
+        ],
+        "strength": "medium"
+      }
+    },
+    "darwin": {
+      "source": "config.macos.default.yaml",
+      "profiles": {
+        "default": {
+          "name": "default",
+          "displayName": "default",
+          "base": null,
+          "isBase": true,
+          "isOverride": false,
+          "isDefault": true,
+          "match": null,
+          "bindings": {
+            "ZL": {
+              "voice": true
+            },
+            "L": {
+              "voice_toggle": true
+            },
+            "ZR": {
+              "voice": true
+            },
+            "R": {
+              "voice_toggle": true
+            },
+            "MINUS": {
+              "key": "enter"
+            },
+            "CAPTURE": {
+              "key": "escape"
+            },
+            "PLUS": {
+              "key": "tab"
+            },
+            "HOME": {
+              "key": "escape"
+            },
+            "A": {
+              "key": "enter"
+            },
+            "B": {
+              "key": "escape"
+            },
+            "X": {
+              "hotkey": [
+                "cmd",
+                "c"
+              ]
+            },
+            "Y": {
+              "hotkey": [
+                "cmd",
+                "v"
+              ]
+            },
+            "UP": {
+              "key": "up"
+            },
+            "DOWN": {
+              "key": "down"
+            },
+            "LEFT": {
+              "key": "left"
+            },
+            "RIGHT": {
+              "key": "right"
+            },
+            "LEFT_SL": {
+              "hotkey": [
+                "cmd",
+                "tab"
+              ]
+            },
+            "LEFT_SR": {
+              "hotkey": [
+                "shift",
+                "cmd",
+                "tab"
+              ]
+            },
+            "RIGHT_SL": {
+              "hotkey": [
+                "cmd",
+                "tab"
+              ]
+            },
+            "RIGHT_SR": {
+              "hotkey": [
+                "shift",
+                "cmd",
+                "tab"
+              ]
+            }
+          }
+        }
+      },
+      "voice": {
+        "hold": [
+          "lshift",
+          "lctrl",
+          "f8"
+        ],
+        "toggle": [
+          "lctrl",
+          "lalt",
+          "f8"
+        ]
+      },
+      "mouse": {
+        "left_stick": "move",
+        "right_stick": "move",
+        "speed": 2500,
+        "scroll_speed": 8,
+        "acceleration": 2.5,
+        "click_button": [
+          "R3",
+          "L3"
+        ]
+      },
+      "haptics": {
+        "click": [
+          "ZL",
+          "L",
+          "LEFT_SL",
+          "LEFT_SR",
+          "L3",
+          "MINUS",
+          "CAPTURE",
+          "UP",
+          "DOWN",
+          "LEFT",
+          "RIGHT",
+          "A",
+          "B",
+          "X",
+          "Y",
+          "ZR",
+          "R",
+          "RIGHT_SL",
+          "RIGHT_SR",
+          "R3",
+          "PLUS",
+          "HOME"
+        ],
+        "strength": "medium"
+      }
+    }
+  }
+}
