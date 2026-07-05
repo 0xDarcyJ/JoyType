@@ -81,14 +81,6 @@ Most settings can be edited from the UI, including profile overrides, actions, T
 
 When running from source, JoyType writes ignored `config.local.yaml` from the checked-in `config.default.yaml`, so local settings stay separate from the release default.
 
-## macOS Notes
-
-The v0.0.4 macOS build is an early Apple silicon preview distributed as a DMG. It is not notarized yet, so macOS may require an Open Anyway step the first time you launch it.
-
-JoyType must be granted Accessibility permission before it can send keyboard, mouse, or window-switching actions. Grant the exact installed app at `/Applications/JoyType.app`; approving a copy from the DMG volume or a development build does not authorize the installed app.
-
-After replacing JoyType with a rebuilt or re-downloaded preview app, macOS may ask for Accessibility approval again. This is expected for the current unsigned preview.
-
 ## Joy-Con Diagnosis
 
 Run this when Windows says the Joy-Con is paired but JoyType cannot connect:
