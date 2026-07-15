@@ -155,7 +155,7 @@ def _dump(data: CommentedMap) -> str:
     return buf.getvalue()
 
 
-def _commit(path: Path, data: CommentedMap) -> None:
+def _commit(path: Path, data: CommentedMap, *, desktop=None) -> None:
     """Validate the candidate document, then write it atomically."""
     text = _dump(data)
     # Full validation: the same path the daemon will take on reload. parse_config
@@ -163,7 +163,7 @@ def _commit(path: Path, data: CommentedMap) -> None:
     # unsupported action shapes, voice placeholders without a voice block, etc.).
     import yaml as _pyyaml
     cfg = parse_config(_pyyaml.safe_load(text))
-    Binder(cfg)
+    Binder(cfg, desktop=desktop)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
@@ -315,6 +315,49 @@ def set_voice_hotkey(path: str | Path, mode: str, keys: list) -> None:
         data["voice"] = voice
     voice[field] = _flow(list(keys))
     _commit(path, data)
+
+
+def migrate_macos_starter_defaults(path: str | Path) -> tuple[str, ...]:
+    """Upgrade exact legacy macOS starter values without touching custom ones.
+
+    This is intentionally value-based and narrow: existing users keep their
+    profiles and personally chosen shortcuts, while untouched v0.0.5-era
+    defaults gain both stick-clicks and Typeless's current Fn toggle.
+    """
+    from .desktop import MacDesktopAdapter
+
+    path = Path(path)
+    data = _load(path)
+    changed: list[str] = []
+
+    mouse = data.get("mouse")
+    if (
+        isinstance(mouse, CommentedMap)
+        and str(mouse.get("click_button", "")).upper() == "R3"
+    ):
+        mouse["click_button"] = _flow(["R3", "L3"])
+        changed.append("mouse.click_button")
+
+    voice = data.get("voice")
+    if isinstance(voice, CommentedMap):
+        hold = tuple(str(key).lower() for key in (voice.get("hold_hotkey") or []))
+        if hold == ("lshift", "lctrl", "f8"):
+            voice["hold_hotkey"] = _flow(["lshift", "lcmd", "f8"])
+            changed.append("voice.hold_hotkey")
+
+        toggle = tuple(str(key).lower() for key in (voice.get("toggle_hotkey") or []))
+        if toggle in {
+            ("lctrl", "lalt", "f8"),
+            ("lshift", "lalt", "f8"),
+        }:
+            voice["toggle_hotkey"] = _flow(["fn"])
+            changed.append("voice.toggle_hotkey")
+
+    if changed:
+        # Validate with the target platform even when this contract is tested
+        # from a Windows development machine.
+        _commit(path, data, desktop=MacDesktopAdapter())
+    return tuple(changed)
 
 
 def set_haptics(path: str | Path, click_buttons: list, strength: str) -> None:

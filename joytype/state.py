@@ -57,6 +57,14 @@ class Button(Enum):
     RIGHT_SR = "RIGHT_SR"
 
 
+class InputSourceEvent(str, Enum):
+    """Lifecycle meaning of one normalized input update."""
+
+    SNAPSHOT = "snapshot"
+    HEARTBEAT = "heartbeat"
+    DISCONNECTED = "disconnected"
+
+
 # Config files use upper-case tokens; accept them case-insensitively.
 _BUTTON_BY_TOKEN = {b.value.upper(): b for b in Button}
 
@@ -110,6 +118,11 @@ class ControllerState:
     # Battery: coarse level 0..4 (4=full), -1 = unknown; plus charging flag.
     battery: int = -1
     charging: bool = False
+    # Runtime-only origin used by multi-device sessions. Transport parsers
+    # leave it unset; composites stamp the stable DeviceInfo.id so button
+    # edges remain independent when two devices expose the same control.
+    source_id: str | None = None
+    source_event: InputSourceEvent = InputSourceEvent.SNAPSHOT
 
     def is_pressed(self, b: Button) -> bool:
         return b in self.buttons

@@ -32,7 +32,14 @@ from .actions import (
 )
 from .config import Config, ConfigError, ProfileConfig
 from .desktop import DesktopAdapter, ForegroundWindow, create_desktop_adapter
-from .state import Button, ButtonEvent, ControllerState, StickState, diff_states
+from .state import (
+    Button,
+    ButtonEvent,
+    ControllerState,
+    InputSourceEvent,
+    StickState,
+    diff_states,
+)
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +127,8 @@ class Binder:
 
         # Last seen snapshot - used for edge detection.
         self._prev: Optional[ControllerState] = None
+        self._prev_by_source: dict[str, ControllerState] = {}
+        self._source_states: dict[str, ControllerState] = {}
         # Timestamp of the previous update; for dt computation on mouse motion.
         self._last_t: float = 0.0
 
@@ -130,11 +139,13 @@ class Binder:
         # confusing the dictation tool. We hold each "release" event for
         # RELEASE_DEBOUNCE_FRAMES additional frames; if the button is back to
         # pressed by then, we drop the release entirely.
-        self._release_debounce: dict[Button, int] = {}
+        self._release_debounce: dict[Button | tuple[str, Button], int] = {}
         # Monotonic gesture clock advanced by HID frame dt. Tests can pass dt
         # directly; production uses the daemon's measured frame interval.
         self._trigger_clock: float = 0.0
-        self._button_triggers: dict[Button, ButtonTriggerRuntime] = {}
+        self._button_triggers: dict[
+            Button | tuple[str, Button], ButtonTriggerRuntime
+        ] = {}
 
         # Currently active profile name. ``None`` means "use auto-detect".
         # Manual override can be driven by the GUI / API.
@@ -146,6 +157,9 @@ class Binder:
         # re-check at most every PROFILE_RECHECK_INTERVAL seconds and reuse the
         # cached profile in between.
         self._profile_cache_t: float = 0.0
+        self._has_auto_profiles = any(
+            profile.match is not None for profile in cfg.profiles.values()
+        )
         # Sub-pixel mouse accumulator: carry fractional pixels across frames so
         # slow / fine stick motion moves smoothly instead of truncating to 0.
         self._mouse_accum_x: float = 0.0
@@ -429,6 +443,8 @@ class Binder:
         """
         if self._manual_profile is not None:
             return self._compiled[self._manual_profile]
+        if not self._has_auto_profiles:
+            return self._compiled[self._default_name]
         now = time.perf_counter()
         if now - self._profile_cache_t >= PROFILE_RECHECK_INTERVAL:
             self._profile_cache_t = now
@@ -452,6 +468,8 @@ class Binder:
         ``dt`` is seconds since the previous call. When omitted we derive it
         from the wall clock; pass an explicit value in tests for determinism.
         """
+        if state.source_event is InputSourceEvent.HEARTBEAT:
+            return
         now = time.perf_counter()
         if dt is None:
             dt = max(now - self._last_t, 1e-3) if self._last_t else 1 / 120
@@ -459,6 +477,33 @@ class Binder:
         self._trigger_clock += dt
 
         profile = self._current_profile()
+        source_id = state.source_id or ""
+        source_key = source_id
+        previous = self._prev_by_source.get(source_key)
+        if state.source_event is InputSourceEvent.DISCONNECTED:
+            if previous is not None:
+                for btn in previous.buttons:
+                    self._release_debounce.pop(
+                        self._runtime_key(source_id, btn),
+                        None,
+                    )
+                    self._fire(ButtonEvent(btn, pressed=False), profile, source_id)
+            for runtime_key in list(self._release_debounce):
+                key_source, _btn = self._split_runtime_key(runtime_key)
+                if key_source == source_id:
+                    self._release_debounce.pop(runtime_key, None)
+            for runtime_key, runtime in list(self._button_triggers.items()):
+                key_source, btn = self._split_runtime_key(runtime_key)
+                if key_source != source_id:
+                    continue
+                if runtime.active_action is not None:
+                    self._release_action(btn, runtime.active_action)
+                self._button_triggers.pop(runtime_key, None)
+            self._prev_by_source.pop(source_key, None)
+            self._source_states.pop(source_key, None)
+            self._refresh_sticks_from_sources()
+            self._prev = state
+            return
         self._process_trigger_timers()
 
         # --- Button edges -> bound actions (with release debouncing) -------
@@ -467,54 +512,92 @@ class Binder:
         # consecutive frames; this swallows single-frame Bluetooth jitter that
         # would otherwise fire on_release prematurely mid-hold on a stateful
         # action like voice hold-to-talk.
-        was_held = self._prev.buttons if self._prev is not None else frozenset()
+        was_held = previous.buttons if previous is not None else frozenset()
         is_held = state.buttons
 
-        # Cancel pending release-debounce for any button that's held again.
-        for btn in list(self._release_debounce.keys()):
-            if btn in is_held:
-                self._release_debounce.pop(btn, None)
+        # A button that returns while its release is still being debounced was
+        # continuously held from the user's perspective. Cancel the pending
+        # release and include it in the logical previous state so this recovery
+        # does not emit a second press (notably a second Alt+Tab step).
+        recovered_from_jitter: set[Button] = set()
+        for runtime_key in list(self._release_debounce.keys()):
+            key_source, btn = self._split_runtime_key(runtime_key)
+            if key_source == source_id and btn in is_held:
+                self._release_debounce.pop(runtime_key, None)
+                recovered_from_jitter.add(btn)
+        logical_was_held = was_held | frozenset(recovered_from_jitter)
 
         # Presses: any button newly held (wasn't in prev, is now).
-        for btn in is_held - was_held:
-            self._release_debounce.pop(btn, None)
-            self._fire(ButtonEvent(btn, pressed=True), profile)
+        for btn in is_held - logical_was_held:
+            runtime_key = self._runtime_key(source_id, btn)
+            self._release_debounce.pop(runtime_key, None)
+            self._fire(ButtonEvent(btn, pressed=True), profile, source_id)
 
         # Releases: any button newly released (was in prev, isn't now).
         # But don't fire immediately - increment its debounce counter and only
         # fire once it's stayed released past RELEASE_DEBOUNCE_FRAMES.
         for btn in was_held - is_held:
-            count = self._release_debounce.get(btn, 0) + 1
+            runtime_key = self._runtime_key(source_id, btn)
+            count = self._release_debounce.get(runtime_key, 0) + 1
             if count > RELEASE_DEBOUNCE_FRAMES:
-                self._release_debounce.pop(btn, None)
-                self._fire(ButtonEvent(btn, pressed=False), profile)
+                self._release_debounce.pop(runtime_key, None)
+                self._fire(ButtonEvent(btn, pressed=False), profile, source_id)
             else:
-                self._release_debounce[btn] = count
+                self._release_debounce[runtime_key] = count
 
         # Now handle buttons that are STILL released (in debounce countdown).
         # These don't appear in the was/is diff above (no transition this
         # frame), but each frame they stay released increments their counter.
-        for btn in list(self._release_debounce.keys()):
+        for runtime_key in list(self._release_debounce.keys()):
+            key_source, btn = self._split_runtime_key(runtime_key)
+            if key_source != source_id:
+                continue
             if btn not in was_held and btn not in is_held:
                 # Was already released last frame, still released now.
                 # (count was incremented when the transition happened, so just
                 # continue counting from there.)
-                count = self._release_debounce[btn] + 1
+                count = self._release_debounce[runtime_key] + 1
                 if count > RELEASE_DEBOUNCE_FRAMES:
-                    self._release_debounce.pop(btn, None)
-                    self._fire(ButtonEvent(btn, pressed=False), profile)
+                    self._release_debounce.pop(runtime_key, None)
+                    self._fire(ButtonEvent(btn, pressed=False), profile, source_id)
                 else:
-                    self._release_debounce[btn] = count
+                    self._release_debounce[runtime_key] = count
 
         # Stash the latest deflection for the fixed-rate mouse thread (see
         # tick_mouse), and handle the edge-based click here on the HID thread.
-        self._latest_left = state.left
-        self._latest_right = state.right
-        self._handle_mouse_click(state)
+        self._source_states[source_key] = state
+        self._refresh_sticks_from_sources()
+        self._handle_mouse_click(state, logical_was_held)
 
+        self._prev_by_source[source_key] = state
         self._prev = state
 
-    def _fire(self, ev, profile: CompiledProfile) -> None:
+    def _refresh_sticks_from_sources(self) -> None:
+        source_states = tuple(self._source_states.values())
+        self._latest_left = max(
+            (item.left for item in source_states),
+            key=lambda stick: stick.magnitude,
+            default=StickState(),
+        )
+        self._latest_right = max(
+            (item.right for item in source_states),
+            key=lambda stick: stick.magnitude,
+            default=StickState(),
+        )
+
+    @staticmethod
+    def _runtime_key(source_id: str, btn: Button) -> Button | tuple[str, Button]:
+        return (source_id, btn) if source_id else btn
+
+    @staticmethod
+    def _split_runtime_key(
+        runtime_key: Button | tuple[str, Button],
+    ) -> tuple[str, Button]:
+        if isinstance(runtime_key, tuple):
+            return runtime_key
+        return "", runtime_key
+
+    def _fire(self, ev, profile: CompiledProfile, source_id: str = "") -> None:
         """Dispatch one button event to its bound trigger binding.
 
         Profile INHERITANCE: a button not bound in the active profile falls back
@@ -523,9 +606,9 @@ class Binder:
         voice, keyboard shortcuts, arrows - from default.
         """
         if ev.pressed:
-            self._on_button_press(ev.button, profile)
+            self._on_button_press(ev.button, profile, source_id)
         else:
-            self._on_button_release(ev.button)
+            self._on_button_release(ev.button, source_id)
 
     def _binding_for(
         self, btn: Button, profile: CompiledProfile
@@ -541,9 +624,15 @@ class Binder:
                     binding = base.bindings.get(btn)
         return binding
 
-    def _on_button_press(self, btn: Button, profile: CompiledProfile) -> None:
+    def _on_button_press(
+        self,
+        btn: Button,
+        profile: CompiledProfile,
+        source_id: str = "",
+    ) -> None:
         now = self._trigger_clock
-        rt = self._button_triggers.get(btn)
+        runtime_key = self._runtime_key(source_id, btn)
+        rt = self._button_triggers.get(runtime_key)
         if (
             rt is not None
             and rt.pending_deadline is not None
@@ -562,17 +651,18 @@ class Binder:
 
         binding = self._binding_for(btn, profile)
         if binding is None:
-            self._button_triggers.pop(btn, None)
+            self._button_triggers.pop(runtime_key, None)
             return
 
         rt = ButtonTriggerRuntime(binding=binding, pressed=True, pressed_at=now)
-        self._button_triggers[btn] = rt
+        self._button_triggers[runtime_key] = rt
         if binding.fires_press_immediately:
             rt.active_action = binding.press
             self._press_action(btn, binding.press)
 
-    def _on_button_release(self, btn: Button) -> None:
-        rt = self._button_triggers.get(btn)
+    def _on_button_release(self, btn: Button, source_id: str = "") -> None:
+        runtime_key = self._runtime_key(source_id, btn)
+        rt = self._button_triggers.get(runtime_key)
         if rt is None:
             return
         now = self._trigger_clock
@@ -580,7 +670,7 @@ class Binder:
 
         if rt.active_action is not None:
             self._release_action(btn, rt.active_action)
-            self._button_triggers.pop(btn, None)
+            self._button_triggers.pop(runtime_key, None)
             return
 
         hold = rt.binding.hold
@@ -591,7 +681,7 @@ class Binder:
         if held_long_enough:
             if hold.on_release:
                 self._tap_action(btn, hold.action)
-            self._button_triggers.pop(btn, None)
+            self._button_triggers.pop(runtime_key, None)
             return
 
         if rt.binding.double is not None:
@@ -601,15 +691,16 @@ class Binder:
 
         if rt.binding.press is not None:
             self._tap_action(btn, rt.binding.press)
-        self._button_triggers.pop(btn, None)
+        self._button_triggers.pop(runtime_key, None)
 
     def _process_trigger_timers(self) -> None:
         now = self._trigger_clock
-        for btn, rt in list(self._button_triggers.items()):
+        for runtime_key, rt in list(self._button_triggers.items()):
+            _source_id, btn = self._split_runtime_key(runtime_key)
             if rt.pending_deadline is not None and now >= rt.pending_deadline:
                 if rt.pending_press is not None:
                     self._tap_action(btn, rt.pending_press)
-                self._button_triggers.pop(btn, None)
+                self._button_triggers.pop(runtime_key, None)
                 continue
 
             hold = rt.binding.hold
@@ -669,6 +760,17 @@ class Binder:
 
         return {"left": pack(self._latest_left), "right": pack(self._latest_right)}
 
+    def pointer_input_active(self) -> bool:
+        """Whether a configured pointer/scroll stick is currently deflected."""
+        mc = self.cfg.mouse
+        return (
+            mc.left_stick in ("move", "scroll")
+            and self._latest_left.magnitude > 0.0
+        ) or (
+            mc.right_stick in ("move", "scroll")
+            and self._latest_right.magnitude > 0.0
+        )
+
     def tick_mouse(self, dt: float) -> None:
         """Move/scroll from the LATEST stick deflection on a fixed timebase.
 
@@ -708,12 +810,19 @@ class Binder:
         self._latest_right = StickState()
         self._mouse_accum_x = 0.0
         self._mouse_accum_y = 0.0
+        self._source_states.clear()
+        self._prev_by_source.clear()
+        self._release_debounce.clear()
 
-    def _handle_mouse_click(self, state: ControllerState) -> None:
+    def _handle_mouse_click(
+        self,
+        state: ControllerState,
+        previous_buttons: frozenset[Button] = frozenset(),
+    ) -> None:
         """Fire a left click on the click-button's rising edge (HID thread)."""
         mc = self.cfg.mouse
         for click_button in mc.click_buttons:
-            prev_held = self._prev is not None and self._prev.is_pressed(click_button)
+            prev_held = click_button in previous_buttons
             now_held = state.is_pressed(click_button)
             if now_held and not prev_held:
                 self.desktop.click_mouse("left")

@@ -24,11 +24,12 @@ mouse:
   click_button: [R3, L3]
 
 # --- Voice dictation --------------------------------------------------------
-# These are user-configurable hotkeys for the dictation tool. They are not
-# macOS system defaults; keep them aligned with the user's dictation app.
+# Typeless uses Fn as its default macOS start/stop shortcut. PUSH TO TALK is a
+# separate optional hold shortcut: configure the same Shift+Command+F8 chord in
+# a dictation tool that supports hold-to-talk, or replace it in JoyType's UI.
 voice:
-  hold_hotkey: [lshift, lctrl, f8]
-  toggle_hotkey: [lctrl, lalt, f8]
+  hold_hotkey: [lshift, lcmd, f8]
+  toggle_hotkey: [fn]
 
 # --- Haptic feedback --------------------------------------------------------
 haptics:
@@ -45,7 +46,8 @@ profiles:
 
   default:
     bindings:
-      # Voice.
+      # Voice. L/R use Typeless's Fn toggle by default. ZL/ZR use the optional
+      # custom hold shortcut above for dictation tools that support it.
       ZL: {voice: true}
       L: {voice_toggle: true}
       ZR: {voice: true}

@@ -47,6 +47,10 @@ STANDARD_REPORT_MIN_LEN = 12
 # Joy-Cons send 49-byte reports over Bluetooth. hidapi's read() MUST use this
 # length or it returns misaligned data where button bytes appear stuck at zero.
 JOYCON_REPORT_LEN = 49
+SILENT_RECOVERY_INTERVAL_S = 1.0
+INITIAL_REPORT_TIMEOUT_S = 2.0
+MACOS_INITIAL_REPORT_TIMEOUT_S = 8.0
+SILENT_DISCONNECT_TIMEOUT_S = 5.0
 
 # Offsets within the report (offset 0 = report-id byte).
 OFFSET_BUTTONS = 3
@@ -425,6 +429,8 @@ def read_states(
     deadzone: float = 0.15,
     curve: str = "exponential",
     should_stop: Callable[[], bool] | None = None,
+    valid_report_timeout_s: float = INITIAL_REPORT_TIMEOUT_S,
+    silent_disconnect_timeout_s: float | None = SILENT_DISCONNECT_TIMEOUT_S,
 ) -> Iterator[ControllerState]:
     """Yield parsed :class:`ControllerState` objects forever.
 
@@ -434,6 +440,10 @@ def read_states(
 
     ``report_len`` MUST be the 49-byte Joy-Con report length; get it from
     :func:`report_length_for`.
+
+    ``silent_disconnect_timeout_s=None`` keeps an already-active stream open
+    across empty reads while recovery writes continue. Explicit HID errors,
+    caller stop requests, and higher-level roster removal still end the stream.
     """
     # Auto-center calibration. A Joy-Con stick rarely rests exactly at the
     # 0x800 center we assume, so a fixed center makes the mouse drift. We
@@ -442,28 +452,91 @@ def read_states(
     from .state import shape_stick
 
     CAL_FRAMES = 12
+    CAL_MAX_CENTER_OFFSET = 0.25
     cal_l: list[tuple[float, float]] = []
     cal_r: list[tuple[float, float]] = []
     center_l = (0.0, 0.0)
     center_r = (0.0, 0.0)
     calibrated = False
+    last_valid_report = time.perf_counter()
+    last_recovery_write = last_valid_report
+    has_seen_valid_report = False
+
+    def input_stream_timed_out() -> bool:
+        timeout_s = (
+            silent_disconnect_timeout_s
+            if has_seen_valid_report
+            else valid_report_timeout_s
+        )
+        if timeout_s is None:
+            return False
+        return (
+            time.perf_counter() - last_valid_report
+            >= max(0.0, timeout_s)
+        )
+
+    def recover_silent_stream() -> None:
+        nonlocal last_recovery_write
+        now = time.perf_counter()
+        if (
+            now - last_valid_report < SILENT_RECOVERY_INTERVAL_S
+            or now - last_recovery_write < SILENT_RECOVERY_INTERVAL_S
+        ):
+            return
+        try:
+            send_keep_alive(device)
+        except OSError as exc:
+            raise ConnectionError(
+                f"Joy-Con recovery write failed: {exc}"
+            ) from exc
+        last_recovery_write = now
 
     while not (should_stop and should_stop()):
         try:
             raw = device.read(report_len)
         except OSError as exc:
-            raise ConnectionError(f"Controller read failed: {exc}") from exc
+            raise ConnectionError(f"Joy-Con read failed: {exc}") from exc
         if not raw:
+            recover_silent_stream()
+            if input_stream_timed_out():
+                message = (
+                    "Joy-Con input stream became silent"
+                    if has_seen_valid_report
+                    else "No valid Joy-Con input report received"
+                )
+                raise ConnectionError(message)
             time.sleep(0.002)
             continue
         state = parse_report(bytes(raw), product_id=product_id)
         if state is None:
+            recover_silent_stream()
+            if input_stream_timed_out():
+                message = (
+                    "Joy-Con input stream became silent"
+                    if has_seen_valid_report
+                    else "No valid Joy-Con input report received"
+                )
+                raise ConnectionError(message)
             continue
+        has_seen_valid_report = True
+        last_valid_report = time.perf_counter()
+        last_recovery_write = last_valid_report
 
         if not calibrated:
-            # Collect resting samples; treat the stick as centered meanwhile.
-            cal_l.append((state.left.x, state.left.y))
-            cal_r.append((state.right.x, state.right.y))
+            # A user may move the stick as soon as the connected UI appears.
+            # Only nominal-center reports are eligible for calibration; held or
+            # moving input stays neutral until enough resting samples arrive.
+            active_stick = (
+                state.right
+                if product_id == JOYCON_R_PRODUCT_ID
+                else state.left
+            )
+            resting = max(abs(active_stick.x), abs(active_stick.y)) <= (
+                CAL_MAX_CENTER_OFFSET
+            )
+            if resting:
+                cal_l.append((state.left.x, state.left.y))
+                cal_r.append((state.right.x, state.right.y))
             if len(cal_l) >= CAL_FRAMES:
                 center_l = (
                     sum(x for x, _ in cal_l) / len(cal_l),

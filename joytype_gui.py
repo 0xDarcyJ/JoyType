@@ -10,6 +10,7 @@ Run:  python joytype_gui.py
 from __future__ import annotations
 
 from ctypes import c_void_p
+import importlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -89,6 +90,7 @@ from PySide6.QtWebChannel import QWebChannel
 
 from joytype import __version__
 from joytype.daemon import ControllerDaemon, DaemonStatus
+from joytype.device import create_device_adapter
 from joytype import actions as jactions
 from joytype import config_writer
 from joytype import paths as jpaths
@@ -144,7 +146,7 @@ def _set_windows_app_user_model_id(shell32=None) -> None:
 
 
 def _should_hard_exit_after_qt_shutdown() -> bool:
-    """Frozen macOS builds skip Python atexit to avoid hidapi/IOKit crashes."""
+    """Frozen macOS builds skip fragile Qt/PyObjC/IOKit atexit teardown."""
     return sys.platform == "darwin" and bool(getattr(sys, "frozen", False))
 
 
@@ -195,17 +197,33 @@ class Bridge(QObject):
         daemon.on_status.append(self._on_status)
 
     @staticmethod
-    def _status_dict(status: DaemonStatus) -> dict:
-        devices = []
-        for device in getattr(status, "devices", ()) or ():
-            devices.append({
-                "id": device.id,
-                "name": device.display_name,
-                "layout_id": device.layout_id,
-                "battery": device.battery,
-                "charging": device.charging,
-                "controls": list(device.controls),
+    def _device_dict(device, *, catalog: bool = False) -> dict:
+        payload = {
+            "id": device.id,
+            "physical_id": device.canonical_physical_id,
+            "name": device.display_name,
+            "layout_id": device.layout_id,
+            "battery": device.battery,
+            "charging": device.charging,
+            "controls": list(device.controls),
+        }
+        if catalog:
+            payload.update({
+                "adapter": device.adapter_name,
+                "capabilities": list(device.capabilities),
             })
+        return payload
+
+    @classmethod
+    def _status_dict(cls, status: DaemonStatus) -> dict:
+        devices = [
+            cls._device_dict(device)
+            for device in (getattr(status, "devices", ()) or ())
+        ]
+        available_devices = [
+            cls._device_dict(device, catalog=True)
+            for device in (getattr(status, "available_devices", ()) or ())
+        ]
         return {
             "connected": status.connected,
             "device": status.device_name,
@@ -217,6 +235,7 @@ class Bridge(QObject):
             "controls": list(status.controls),
             "layout_id": status.layout_id,
             "devices": devices,
+            "available_devices": available_devices,
             "desktop_platform": getattr(status, "desktop_platform", ""),
             "desktop_capabilities": list(
                 getattr(status, "desktop_capabilities", ()) or ()
@@ -525,6 +544,8 @@ class Bridge(QObject):
 class InputPlatformWindow(QWebEngineView):
     """WebEngine host window that hides to tray on ordinary close."""
 
+    visibilityChanged = Signal(bool)
+
     def __init__(self, close_lifecycle: CloseToTrayController) -> None:
         super().__init__()
         self._close_lifecycle = close_lifecycle
@@ -569,6 +590,14 @@ class InputPlatformWindow(QWebEngineView):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._close_lifecycle.handle_close(event, self.hide)
+
+    def hideEvent(self, event) -> None:
+        self.visibilityChanged.emit(False)
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.visibilityChanged.emit(True)
 
 
 class LoggingWebEnginePage(QWebEnginePage):
@@ -664,13 +693,100 @@ def main() -> int:
     _configure_file_logging()
     log = logging.getLogger("joytype.gui")
     _set_windows_app_user_model_id()
+    if sys.platform == "darwin" and CONFIG.exists():
+        try:
+            migrated = config_writer.migrate_macos_starter_defaults(CONFIG)
+            if migrated:
+                log.info("migrated macOS starter config fields: %s", ", ".join(migrated))
+        except Exception:
+            # A migration must never prevent an otherwise valid user config
+            # from starting. The original file remains untouched because the
+            # writer validates and replaces it atomically.
+            log.exception("migrating macOS starter config failed")
     app = QApplication(sys.argv)
     app.setApplicationName("JoyType")
     app.setQuitOnLastWindowClosed(False)
     if ICON.exists():
         app.setWindowIcon(QIcon(str(ICON)))
 
-    daemon = ControllerDaemon(CONFIG)
+    sdl_pump_backend = None
+    sdl_battery_fallback = None
+    macos_iine_battery = None
+    macos_controller_backend = None
+    if sys.platform == "darwin":
+        try:
+            battery_module = importlib.import_module("joytype.macos_bluetooth")
+            macos_iine_battery = battery_module.MacBluetoothBattery()
+        except Exception:
+            log.exception("initializing macOS IINE battery reader failed")
+        try:
+            controller_module = importlib.import_module("joytype.macos_controllers")
+            macos_controller_backend = (
+                controller_module.MainThreadMacControllerBackend()
+            )
+        except Exception:
+            log.exception("initializing shared main-thread macOS input failed")
+            return 2
+    if sys.platform == "win32":
+        try:
+            from joytype.windows_bluetooth import WindowsBluetoothBattery
+
+            sdl_module = importlib.import_module("joytype.sdl_gamepad")
+            sdl_pump_backend = sdl_module.MainThreadPumpedSdlBackend()
+            sdl_battery_fallback = WindowsBluetoothBattery()
+            # Seed the first cached snapshot before the daemon's worker opens
+            # its consumer session.  All native SDL work stays on this thread.
+            sdl_pump_backend.pump()
+        except Exception:
+            log.exception("initializing main-thread SDL input pump failed")
+            if sdl_pump_backend is not None:
+                try:
+                    sdl_pump_backend.close()
+                except Exception:
+                    log.exception("closing failed SDL input pump failed")
+            sdl_pump_backend = None
+
+    daemon = ControllerDaemon(
+        CONFIG,
+        device_adapter=create_device_adapter(
+            sdl_backend=sdl_pump_backend,
+            sdl_battery_fallback=sdl_battery_fallback,
+            macos_iine_battery=macos_iine_battery,
+            macos_controller_backend=macos_controller_backend,
+        ) if sdl_pump_backend is not None else create_device_adapter(
+            include_sdl=False,
+            macos_iine_battery=macos_iine_battery,
+            macos_controller_backend=macos_controller_backend,
+        ),
+    )
+    sdl_pump_timer = QTimer(app)
+    sdl_pump_timer.setInterval(16)
+
+    def pump_sdl_inputs() -> None:
+        if sdl_pump_backend is None:
+            return
+        try:
+            sdl_pump_backend.pump()
+        except Exception:
+            log.exception("main-thread SDL input pump failed")
+
+    sdl_pump_timer.timeout.connect(pump_sdl_inputs)
+    if sdl_pump_backend is not None:
+        sdl_pump_timer.start()
+    macos_controller_timer = QTimer(app)
+    macos_controller_timer.setInterval(250)
+
+    def pump_macos_controllers() -> None:
+        if macos_controller_backend is None:
+            return
+        try:
+            macos_controller_backend.pump()
+        except Exception:
+            log.exception("main-thread macOS controller recovery pump failed")
+
+    macos_controller_timer.timeout.connect(pump_macos_controllers)
+    if macos_controller_backend is not None:
+        macos_controller_timer.start()
     bridge = Bridge(daemon)
     daemon.on_log.append(
         lambda level, message: log.log(
@@ -715,6 +831,7 @@ def main() -> int:
     tray.setVisible(True)
 
     daemon_stopped = False
+    input_backends_closed = False
 
     def stop_daemon_once() -> None:
         nonlocal daemon_stopped
@@ -722,6 +839,18 @@ def main() -> int:
             return
         daemon_stopped = True
         daemon.stop()
+
+    def close_input_backends_once() -> None:
+        nonlocal input_backends_closed
+        if input_backends_closed:
+            return
+        input_backends_closed = True
+        if sdl_pump_backend is not None:
+            sdl_pump_timer.stop()
+            sdl_pump_backend.close()
+        if macos_controller_backend is not None:
+            macos_controller_timer.stop()
+            macos_controller_backend.close()
 
     close_lifecycle = CloseToTrayController(
         "JoyType",
@@ -752,6 +881,39 @@ def main() -> int:
     channel = QWebChannel()
     channel.registerObject("bridge", bridge)
     view.page().setWebChannel(channel)
+    webui_visible = True
+
+    def sync_webui_visibility(visible: bool) -> None:
+        nonlocal webui_visible
+        webui_visible = visible
+        page = view.page()
+        if visible:
+            try:
+                page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+                page.runJavaScript("window.setJoyTypeVisible && window.setJoyTypeVisible(true)")
+            except RuntimeError:
+                pass
+            return
+
+        def freeze_after_js(_result=None) -> None:
+            if webui_visible:
+                return
+            try:
+                page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+            except RuntimeError:
+                pass
+
+        try:
+            page.runJavaScript(
+                "(() => {"
+                "window.setJoyTypeVisible && window.setJoyTypeVisible(false);"
+                "})()",
+                freeze_after_js,
+            )
+        except RuntimeError:
+            freeze_after_js()
+
+    view.visibilityChanged.connect(sync_webui_visibility)
     view.loadStarted.connect(lambda: log.info("webui load started: %s", WEBUI))
     view.loadFinished.connect(
         lambda ok: log.info("webui load finished ok=%s url=%s", ok, view.url().toString())
@@ -779,6 +941,10 @@ def main() -> int:
             stop_daemon_once()
         except Exception:
             log.exception("stopping daemon during shutdown failed")
+        try:
+            close_input_backends_once()
+        except Exception:
+            log.exception("closing main-thread input backend failed")
         try:
             bridge.endWindowDrag()
         except Exception:
@@ -829,6 +995,7 @@ def main() -> int:
         return app.exec()
     finally:
         stop_daemon_once()
+        close_input_backends_once()
 
 
 if __name__ == "__main__":

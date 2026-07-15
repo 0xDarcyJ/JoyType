@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from typing import Iterable, Optional, Protocol
 
@@ -190,6 +192,7 @@ class WindowsDesktopAdapter:
 
 
 class MacDesktopAdapter:
+    _ACCESSIBILITY_CACHE_S = 2.0
     platform_id = "darwin"
     capabilities = (
         DESKTOP_CAP_KEY_INPUT,
@@ -199,14 +202,33 @@ class MacDesktopAdapter:
 
     def __init__(self) -> None:
         self._missing_accessibility_logged = False
+        self._accessibility_lock = threading.Lock()
+        self._accessibility_cached: bool | None = None
+        self._accessibility_checked_at = 0.0
 
-    def _accessibility_granted(self) -> bool:
+    def _read_accessibility_granted(self, *, force: bool = False) -> bool:
+        """Read AX trust without calling AppKit/AX on every mouse tick."""
         from . import macos_util as mu
 
-        try:
-            granted = mu.is_accessibility_trusted()
-        except mu.MacOSFrameworkError:
-            granted = False
+        now = time.monotonic()
+        with self._accessibility_lock:
+            if (
+                not force
+                and self._accessibility_cached is not None
+                and now - self._accessibility_checked_at
+                < self._ACCESSIBILITY_CACHE_S
+            ):
+                return self._accessibility_cached
+            try:
+                granted = bool(mu.is_accessibility_trusted())
+            except mu.MacOSFrameworkError:
+                granted = False
+            self._accessibility_cached = granted
+            self._accessibility_checked_at = now
+            return granted
+
+    def _accessibility_granted(self) -> bool:
+        granted = self._read_accessibility_granted()
         if granted:
             self._missing_accessibility_logged = False
             return True
@@ -219,7 +241,7 @@ class MacDesktopAdapter:
         from . import macos_util as mu
 
         try:
-            accessibility_granted = mu.is_accessibility_trusted()
+            accessibility_granted = self._read_accessibility_granted(force=True)
             accessibility_detail = (
                 ""
                 if accessibility_granted

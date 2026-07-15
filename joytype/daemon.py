@@ -21,6 +21,7 @@ any UI framework on purpose.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -37,9 +38,9 @@ from .device import (
     DeviceInfo,
     DeviceRuntimeStatus,
     InputReadSettings,
-    JoyConHidAdapter,
+    create_device_adapter,
 )
-from .state import ButtonEvent, ControllerState, diff_states
+from .state import ButtonEvent, ControllerState, InputSourceEvent, diff_states
 
 log = logging.getLogger("joytype")
 
@@ -54,7 +55,12 @@ CONFIG_CHECK_INTERVAL = 2.0
 # How often to check whether the physical device roster changed while a
 # controller stream is still alive. This lets a newly reconnected Joy-Con join
 # without waiting for the already-open side to disconnect.
-DEVICE_ROSTER_CHECK_INTERVAL_S = 1.0
+DEVICE_ROSTER_CHECK_INTERVAL_S = 2.5
+# After three unchanged checks, reduce enumeration work. Joy-Con sessions keep
+# a shorter steady interval so a newly awake sibling still joins promptly.
+DEVICE_ROSTER_STEADY_INTERVAL_S = 10.0
+DEVICE_ROSTER_SIBLING_STEADY_INTERVAL_S = 5.0
+DEVICE_ROSTER_STABLE_CHECKS = 3
 # Minimum spacing between click-feedback writes for the same physical control.
 HAPTIC_MIN_INTERVAL_S = 0.08
 
@@ -82,6 +88,7 @@ class DaemonStatus:
     controls: tuple[str, ...] = ()  # control tokens exposed by current device
     layout_id: str = ""            # UI/layout hint for current device
     devices: tuple[DeviceRuntimeStatus, ...] = ()
+    available_devices: tuple[DeviceInfo, ...] = ()
     desktop_platform: str = ""
     desktop_capabilities: tuple[str, ...] = ()
     permissions: tuple[PermissionStatus, ...] = ()
@@ -121,7 +128,7 @@ class ControllerDaemon:
         if not self.config_path.exists():
             raise FileNotFoundError(f"Config not found: {self.config_path}")
 
-        self.device_adapter: DeviceAdapter = device_adapter or JoyConHidAdapter()
+        self.device_adapter: DeviceAdapter = device_adapter or create_device_adapter()
         self.desktop: DesktopAdapter = desktop or create_desktop_adapter()
 
         self._lifecycle_lock = threading.RLock()
@@ -132,6 +139,9 @@ class ControllerDaemon:
         self._reload_gate_lock = threading.Lock()
         self._reload_gate_depth = 0
         self._worker_generation = 0
+        self._active_session_lock = threading.Lock()
+        self._active_session = None
+        self._mouse_activity = threading.Event()
 
         # Binder is built up-front so config errors surface immediately.
         self.binder: Binder = self._build_binder()
@@ -176,6 +186,10 @@ class ControllerDaemon:
         controls = overrides.get("controls", self._last_status.controls)
         layout_id = overrides.get("layout_id", self._last_status.layout_id)
         devices = overrides.get("devices", self._last_status.devices)
+        available_devices = overrides.get(
+            "available_devices",
+            self._last_status.available_devices,
+        )
         if not connected:
             controls = ()
             layout_id = ""
@@ -194,9 +208,13 @@ class ControllerDaemon:
                         detail=str(exc),
                     ),
                 )
-        with self._binder_lock:
-            profile = self.binder.active_profile_name
-            manual_profile = self.binder._manual_profile  # noqa: SLF001
+        if "profile" in overrides and "manual_profile" in overrides:
+            profile = overrides["profile"]
+            manual_profile = overrides["manual_profile"]
+        else:
+            with self._binder_lock:
+                profile = self.binder.active_profile_name
+                manual_profile = self.binder._manual_profile  # noqa: SLF001
         next_status = DaemonStatus(
             connected=connected,
             device_name=overrides.get("device_name", self._last_status.device_name),
@@ -209,6 +227,7 @@ class ControllerDaemon:
             controls=tuple(controls),
             layout_id=layout_id,
             devices=tuple(devices),
+            available_devices=tuple(available_devices),
             desktop_platform=overrides.get(
                 "desktop_platform",
                 self.desktop.platform_id,
@@ -253,6 +272,7 @@ class ControllerDaemon:
             self._worker_generation += 1
             generation = self._worker_generation
             self._stop.clear()
+            self._mouse_activity.clear()
             # Self-heal: clear any modifier left stuck by a previous crash /
             # force-kill (e.g. Alt held by the window-cycler when the process
             # was killed mid-cycle), so a fresh launch never inherits a jammed
@@ -278,8 +298,10 @@ class ControllerDaemon:
         """Signal the worker to stop and join it."""
         with self._lifecycle_lock:
             self._stop.set()
+            self._mouse_activity.set()
             worker = self._worker
             mouse_worker = self._mouse_worker
+        self._request_active_session_stop()
         if worker is not None:
             worker.join(timeout=5.0)
         if mouse_worker is not None:
@@ -334,34 +356,50 @@ class ControllerDaemon:
                 battery=battery,
                 charging=charging,
                 controls=info.controls,
+                physical_id=info.canonical_physical_id,
             ),
         )
 
     @staticmethod
     def _device_roster_signature(
         devices: tuple[DeviceRuntimeStatus, ...] | list[DeviceInfo],
-    ) -> tuple[tuple[str, str], ...]:
-        return tuple(
-            sorted(
-                (device.id, device.layout_id)
-                for device in devices
-                if device.id
-            )
-        )
+    ) -> tuple[str, ...]:
+        return tuple(sorted({
+            device.canonical_physical_id
+            for device in devices
+            if device.canonical_physical_id
+        }))
 
     def _device_roster_changed(
         self,
         current_devices: tuple[DeviceRuntimeStatus, ...],
+        *,
+        active_adapter_name: str | None = None,
+        reconnect_on_added_devices: bool = False,
+        discovered_devices: tuple[DeviceInfo, ...] | None = None,
     ) -> bool:
-        try:
-            discovered = self.device_adapter.discover()
-        except Exception:
-            log.debug("device discover failed during roster check", exc_info=True)
-            return False
-        return (
-            self._device_roster_signature(current_devices)
-            != self._device_roster_signature(discovered)
-        )
+        if discovered_devices is None:
+            try:
+                discovered = self.device_adapter.discover()
+            except Exception:
+                log.debug("device discover failed during roster check", exc_info=True)
+                return False
+        else:
+            discovered = list(discovered_devices)
+        if (
+            active_adapter_name
+            and active_adapter_name != self.device_adapter.name
+        ):
+            discovered = [
+                device
+                for device in discovered
+                if device.adapter_name == active_adapter_name
+            ]
+        current_ids = set(self._device_roster_signature(current_devices))
+        discovered_ids = set(self._device_roster_signature(discovered))
+        if not current_ids.issubset(discovered_ids):
+            return True
+        return reconnect_on_added_devices and current_ids != discovered_ids
 
     def _run(self, generation: int) -> None:
         """Top-level worker loop: connect, stream, reconnect, watch config."""
@@ -422,6 +460,15 @@ class ControllerDaemon:
         """
         self._preserve_status_for_roster_reconnect = False
         try:
+            available_devices = tuple(self.device_adapter.discover())
+        except Exception:
+            available_devices = ()
+            log.debug("device discovery failed before open", exc_info=True)
+        self._emit_status(available_devices=available_devices)
+        try:
+            # The editor's device picker is view-only. Runtime always opens
+            # every supported input exposed by the catalog so all mappings
+            # remain live at the same time.
             session = self.device_adapter.open()
         except RuntimeError as exc:
             # Not paired / asleep - log once per search episode, then go quiet.
@@ -433,6 +480,8 @@ class ControllerDaemon:
             self._emit_log("ERROR", f"open device failed: {exc}")
             return False
         self._search_logged = False
+        with self._active_session_lock:
+            self._active_session = session
 
         name = session.info.display_name
         self._emit_status(
@@ -457,7 +506,7 @@ class ControllerDaemon:
         self._emit_status()
 
         prev_t = time.perf_counter()
-        prev_state: Optional[ControllerState] = None
+        prev_states: dict[str, ControllerState] = {}
         with self._binder_lock:
             cfg = self.binder.cfg
             keep_alive_s = cfg.keep_alive_s
@@ -467,6 +516,8 @@ class ControllerDaemon:
             )
         last_keepalive = time.perf_counter()
         last_roster_check = 0.0
+        roster_check_interval = DEVICE_ROSTER_CHECK_INTERVAL_S
+        stable_roster_checks = 0
         try:
             for state in session.read_states(settings):
                 if self._stop.is_set() or not self._stream_is_current(generation):
@@ -474,11 +525,15 @@ class ControllerDaemon:
                 now = time.perf_counter()
                 dt = max(now - prev_t, 1e-3)
                 prev_t = now
-                if self._reload_gate.is_set():
+                if (
+                    self._reload_gate.is_set()
+                    and state.source_event is InputSourceEvent.SNAPSHOT
+                ):
                     # A UI-triggered config reload is waiting for the binder
                     # lock. Yield this frame so the new binding table can swap
                     # in before the next physical button press is handled.
-                    prev_state = state
+                    if state.source_id is not None:
+                        prev_states[state.source_id] = state
                     time.sleep(0.002)
                     continue
 
@@ -490,10 +545,17 @@ class ControllerDaemon:
                 with self._binder_lock:
                     needs_haptic_edges = bool(self.binder.cfg.haptics.click)
                 events: list[ButtonEvent] = []
-                if prev_state is not None and (
+                source_key = state.source_id or ""
+                previous = prev_states.get(source_key)
+                if previous is not None and (
                     self.on_button_event or needs_haptic_edges
                 ):
-                    events = list(diff_states(prev_state, state))
+                    compared_state = (
+                        ControllerState()
+                        if state.source_event is InputSourceEvent.DISCONNECTED
+                        else state
+                    )
+                    events = list(diff_states(previous, compared_state))
                     for ev in events:
                         for cb in list(self.on_button_event):
                             try:
@@ -505,33 +567,135 @@ class ControllerDaemon:
                     if (self._stop.is_set()
                             or not self._stream_is_current(generation)):
                         break
-                    self.binder.update(state, dt=dt)
+                    if state.source_event is not InputSourceEvent.HEARTBEAT:
+                        self.binder.update(state, dt=dt)
+                    pointer_active = self.binder.pointer_input_active()
+                if pointer_active:
+                    self._mouse_activity.set()
+                else:
+                    self._mouse_activity.clear()
 
                 for ev in events:
-                    self._play_press_haptic(session, ev)
+                    self._play_press_haptic(session, ev, source_id=source_key)
 
                 # Battery changes rarely; push status only when the aggregate
                 # value or one child device's runtime metadata changes.
                 devices = self._session_device_statuses(session)
-                if (state.battery != self._battery_level
-                        or state.charging != self._charging
+                known_batteries = [
+                    device.battery for device in devices if device.battery >= 0
+                ]
+                battery = max(known_batteries, default=-1)
+                charging = any(device.charging for device in devices)
+                if (battery != self._battery_level
+                        or charging != self._charging
                         or devices != self._last_status.devices):
-                    self._battery_level = state.battery
-                    self._charging = state.charging
+                    self._battery_level = battery
+                    self._charging = charging
                     self._emit_status(devices=devices)
 
                 if (
                     now - last_roster_check
-                    >= DEVICE_ROSTER_CHECK_INTERVAL_S
+                    >= roster_check_interval
                 ):
                     last_roster_check = now
-                    if self._device_roster_changed(devices):
-                        self._emit_log(
-                            "INFO",
-                            "Device roster changed; reconnecting input session.",
+                    discover_failed = False
+                    try:
+                        available_devices = tuple(self.device_adapter.discover())
+                    except Exception:
+                        discover_failed = True
+                        available_devices = self._last_status.available_devices
+                        log.debug(
+                            "device discover failed during roster refresh",
+                            exc_info=True,
                         )
-                        self._preserve_status_for_roster_reconnect = True
-                        break
+                    catalog_changed = (
+                        available_devices != self._last_status.available_devices
+                    )
+                    self._emit_status(available_devices=available_devices)
+                    remove_missing = getattr(
+                        session,
+                        "remove_missing_devices",
+                        None,
+                    )
+                    supports_live_remove = callable(remove_missing)
+                    live_remove_ok = False
+                    if supports_live_remove:
+                        try:
+                            available_physical_ids = set(
+                                self._device_roster_signature(available_devices)
+                            )
+                            removed_count = remove_missing(available_physical_ids)
+                            live_remove_ok = True
+                            if removed_count:
+                                self._emit_log(
+                                    "INFO",
+                                    f"Removed {removed_count} input device(s).",
+                                )
+                        except Exception as exc:  # noqa: BLE001 - fallback below
+                            self._emit_log(
+                                "WARNING",
+                                f"Could not remove input device: {exc}",
+                            )
+                    add_sessions = getattr(session, "add_sessions", None)
+                    open_additional = getattr(
+                        self.device_adapter,
+                        "open_additional",
+                        None,
+                    )
+                    supports_live_add = (
+                        callable(add_sessions) and callable(open_additional)
+                    )
+                    if supports_live_add:
+                        active_physical_ids = set(
+                            self._device_roster_signature(devices)
+                        )
+                        try:
+                            new_sessions = open_additional(active_physical_ids)
+                            if new_sessions:
+                                add_sessions(new_sessions)
+                                devices = self._session_device_statuses(session)
+                                self._emit_status(
+                                    controls=session.info.controls,
+                                    layout_id=session.info.layout_id,
+                                    devices=devices,
+                                )
+                                self._emit_log(
+                                    "INFO",
+                                    f"Added {len(new_sessions)} input device(s).",
+                                )
+                        except Exception as exc:  # noqa: BLE001 - active input continues
+                            self._emit_log(
+                                "WARNING",
+                                f"Could not add input device: {exc}",
+                            )
+                    reconnect_for_roster = self._device_roster_changed(
+                        devices,
+                        active_adapter_name=session.info.adapter_name,
+                        reconnect_on_added_devices=(
+                            session.info.auto_open_siblings
+                            and not supports_live_add
+                        ),
+                        discovered_devices=available_devices,
+                    )
+                    if reconnect_for_roster:
+                        if not live_remove_ok:
+                            self._emit_log(
+                                "INFO",
+                                "Device roster changed; reconnecting input session.",
+                            )
+                            self._preserve_status_for_roster_reconnect = True
+                            break
+                    if discover_failed or catalog_changed:
+                        stable_roster_checks = 0
+                        roster_check_interval = DEVICE_ROSTER_CHECK_INTERVAL_S
+                    else:
+                        stable_roster_checks += 1
+                        if stable_roster_checks >= DEVICE_ROSTER_STABLE_CHECKS:
+                            roster_check_interval = (
+                                DEVICE_ROSTER_SIBLING_STEADY_INTERVAL_S
+                                if session.info.auto_open_siblings
+                                else DEVICE_ROSTER_STEADY_INTERVAL_S
+                            )
 
                 # Optional keep-alive: poke the controller so it doesn't idle-
                 # sleep (which makes the next press laggy). Disabled when 0.
@@ -544,7 +708,10 @@ class ControllerDaemon:
                     except Exception:
                         pass
 
-                prev_state = state
+                if state.source_event is InputSourceEvent.DISCONNECTED:
+                    prev_states.pop(source_key, None)
+                elif state.source_event is InputSourceEvent.SNAPSHOT:
+                    prev_states[source_key] = state
         except ConnectionError as exc:
             self._emit_log("WARNING", f"Controller disconnected: {exc}")
         except Exception as exc:  # noqa: BLE001 - worker must survive any error
@@ -558,8 +725,12 @@ class ControllerDaemon:
             try:
                 with self._binder_lock:
                     self.binder.reset_sticks()
+                self._mouse_activity.clear()
             except Exception:
                 pass
+            with self._active_session_lock:
+                if self._active_session is session:
+                    self._active_session = None
             try:
                 session.close()
             except Exception:
@@ -571,7 +742,13 @@ class ControllerDaemon:
                 self._emit_status(connected=False)
         return True
 
-    def _play_press_haptic(self, session, ev: ButtonEvent) -> None:
+    def _play_press_haptic(
+        self,
+        session,
+        ev: ButtonEvent,
+        *,
+        source_id: str = "",
+    ) -> None:
         if not ev.pressed:
             return
         with self._binder_lock:
@@ -584,17 +761,26 @@ class ControllerDaemon:
         if ev.button.value not in session.info.controls:
             return
         now = time.perf_counter()
-        haptic_key = (session.info.id, ev.button.value)
+        haptic_key = (source_id or session.info.id, ev.button.value)
         last = self._last_haptic_at.get(haptic_key)
         if last is not None and now - last < HAPTIC_MIN_INTERVAL_S:
             return
         self._last_haptic_at[haptic_key] = now
         try:
-            session.play_feedback(
-                HAPTIC_CLICK,
-                ev.button.value,
-                strength=strength,
-            )
+            routed_feedback = getattr(session, "play_feedback_for_source", None)
+            if source_id and callable(routed_feedback):
+                routed_feedback(
+                    source_id,
+                    HAPTIC_CLICK,
+                    ev.button.value,
+                    strength=strength,
+                )
+            else:
+                session.play_feedback(
+                    HAPTIC_CLICK,
+                    ev.button.value,
+                    strength=strength,
+                )
         except Exception as exc:
             self._emit_log(
                 "WARNING",
@@ -623,12 +809,27 @@ class ControllerDaemon:
         irregularly. Runs the daemon's whole lifetime; it emits nothing while
         the deflection is centered (disconnected or stick at rest).
         """
-        MOUSE_TICK = 1.0 / 144.0   # ~144 Hz cursor updates
+        MOUSE_TICK = 1.0 / 144.0   # ~144 Hz only while a stick is deflected
         MAX_DT = 0.05              # clamp so a scheduling hiccup can't jump far
-        self.desktop.begin_high_res_timer(1)  # ~1ms sleeps instead of Windows' ~15ms
+        timer_active = False
+        trace_enabled = os.environ.get("JOYTYPE_INPUT_TRACE") == "1"
+        trace_last = time.perf_counter()
+        trace_ticks = 0
+        trace_max_ms = 0.0
         try:
             last = time.perf_counter()
             while not self._stop.is_set() and self._stream_is_current(generation):
+                if not self._mouse_activity.is_set():
+                    if timer_active:
+                        self.desktop.end_high_res_timer(1)
+                        timer_active = False
+                    self._mouse_activity.wait(0.25)
+                    last = time.perf_counter()
+                    continue
+                if not timer_active:
+                    self.desktop.begin_high_res_timer(1)
+                    timer_active = True
+                    last = time.perf_counter()
                 now = time.perf_counter()
                 dt = now - last
                 last = now
@@ -639,22 +840,59 @@ class ControllerDaemon:
                     last = time.perf_counter()
                     continue
                 try:
-                    with self._binder_lock:
-                        if (self._stop.is_set()
-                                or not self._stream_is_current(generation)):
-                            break
-                        self.binder.tick_mouse(dt)
+                    if (self._stop.is_set()
+                            or not self._stream_is_current(generation)):
+                        break
+                    # Mouse integration owns only its accumulator and reads
+                    # immutable stick snapshots. It must never wait behind the
+                    # input/profile lock: foreground-window queries and config
+                    # work can block that path for seconds and visibly freeze
+                    # cursor motion. Binder replacement is an atomic reference
+                    # swap; the reload gate above prevents normal UI reloads
+                    # from racing this fast path.
+                    binder = self.binder
+                    tick_started = time.perf_counter()
+                    binder.tick_mouse(dt)
+                    if trace_enabled:
+                        trace_ticks += 1
+                        trace_max_ms = max(
+                            trace_max_ms,
+                            (time.perf_counter() - tick_started) * 1000,
+                        )
+                        if time.perf_counter() - trace_last >= 1.0:
+                            log.info(
+                                "mouse trace ticks=%d max_ms=%.3f active=%s",
+                                trace_ticks,
+                                trace_max_ms,
+                                self._mouse_activity.is_set(),
+                            )
+                            trace_ticks = 0
+                            trace_max_ms = 0.0
+                            trace_last = time.perf_counter()
                 except Exception:
                     log.exception("mouse tick failed")
                 remaining = MOUSE_TICK - (time.perf_counter() - now)
                 if remaining > 0:
                     self._stop.wait(remaining)
         finally:
-            self.desktop.end_high_res_timer(1)
+            if timer_active:
+                self.desktop.end_high_res_timer(1)
 
     # ------------------------------------------------------------------
     # UI-driven actions
     # ------------------------------------------------------------------
+
+    def _request_active_session_stop(self) -> None:
+        with self._active_session_lock:
+            session = self._active_session
+        if session is None:
+            return
+        request_stop = getattr(session, "request_stop", None)
+        if callable(request_stop):
+            try:
+                request_stop()
+            except Exception:
+                log.debug("active device stop request failed", exc_info=True)
 
     def set_profile(self, name: str) -> None:
         """Force a profile (``__auto__`` to reset to auto-detect)."""
@@ -761,3 +999,10 @@ class ControllerDaemon:
             self.binder = fresh
         finally:
             self._binder_lock.release()
+        with self._binder_lock:
+            pointer_check = getattr(self.binder, "pointer_input_active", None)
+            pointer_active = bool(pointer_check()) if callable(pointer_check) else False
+        if pointer_active:
+            self._mouse_activity.set()
+        else:
+            self._mouse_activity.clear()

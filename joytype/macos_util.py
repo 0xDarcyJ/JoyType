@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 from pathlib import Path
+import queue
 import subprocess
 import threading
 from typing import Iterable, Optional
@@ -87,6 +88,12 @@ KEY_CODES: dict[str, int] = {
     "rcmd": 54,
     "rcommand": 54,
     "rwin": 54,
+    # Globe/Fn. Carbon exposes this as kVK_Function (0x3f); Quartz marks the
+    # event with kCGEventFlagMaskSecondaryFn so global-shortcut listeners such
+    # as Typeless can distinguish it from an ordinary key.
+    "fn": 63,
+    "function": 63,
+    "globe": 63,
     # Whitespace / editing
     "enter": 36,
     "return": 36,
@@ -187,6 +194,7 @@ _KEY_CODE_TO_NAME: dict[int, str] = {
     61: "ralt",
     55: "lcmd",
     54: "rcmd",
+    63: "fn",
     36: "enter",
     48: "tab",
     49: "space",
@@ -223,6 +231,9 @@ _SWITCHER_COMMIT_MS = 800
 _SWITCHER_LOCK = threading.Lock()
 _SWITCHER_TIMER: threading.Timer | None = None
 _SWITCHER_COMMAND_HELD = False
+_SWITCHER_TASKS: queue.Queue[bool] = queue.Queue()
+_SWITCHER_WORKER_LOCK = threading.Lock()
+_SWITCHER_WORKER: threading.Thread | None = None
 
 
 def resolve_key(name: str) -> int:
@@ -256,6 +267,7 @@ def _modifier_flags(q) -> dict[int, int]:
         KEY_CODES["ralt"]: q.kCGEventFlagMaskAlternate,
         KEY_CODES["lcmd"]: q.kCGEventFlagMaskCommand,
         KEY_CODES["rcmd"]: q.kCGEventFlagMaskCommand,
+        KEY_CODES["fn"]: getattr(q, "kCGEventFlagMaskSecondaryFn", 1 << 23),
     }
 
 
@@ -356,12 +368,14 @@ def release_all_modifiers() -> None:
         KEY_CODES["ralt"],
         KEY_CODES["lcmd"],
         KEY_CODES["rcmd"],
+        KEY_CODES["fn"],
     ):
         try:
             release_key(key_code)
         except Exception:
             pass
     _HELD_MODIFIER_FLAGS = 0
+    _cancel_pending_system_switches()
     _release_system_switcher()
 
 
@@ -646,6 +660,47 @@ def _commit_system_switcher() -> None:
         _release_system_switcher_locked()
 
 
+def _ensure_system_switcher_worker() -> None:
+    global _SWITCHER_WORKER
+    with _SWITCHER_WORKER_LOCK:
+        if _SWITCHER_WORKER is not None and _SWITCHER_WORKER.is_alive():
+            return
+        _SWITCHER_WORKER = threading.Thread(
+            target=_system_switcher_worker,
+            name="macos-system-switcher",
+            daemon=True,
+        )
+        _SWITCHER_WORKER.start()
+
+
+def _system_switcher_worker() -> None:
+    while True:
+        forward = _SWITCHER_TASKS.get()
+        try:
+            if not _switch_window_via_system_events(forward=forward):
+                log.info("macos switch_window falling back to direct activation")
+                _activate_window_direct(forward=forward)
+        except Exception:
+            log.exception("queued macOS window switch failed")
+        finally:
+            _SWITCHER_TASKS.task_done()
+
+
+def _cancel_pending_system_switches() -> None:
+    while True:
+        try:
+            _SWITCHER_TASKS.get_nowait()
+        except queue.Empty:
+            return
+        else:
+            _SWITCHER_TASKS.task_done()
+
+
+def _wait_for_system_switcher_idle() -> None:
+    """Wait for queued switch steps; intended for deterministic tests."""
+    _SWITCHER_TASKS.join()
+
+
 def _switch_window_via_system_events(forward: bool = True) -> bool:
     """Use macOS's real Command+Tab switcher through System Events.
 
@@ -709,11 +764,10 @@ def _activate_window_direct(forward: bool = True) -> bool:
 
 
 def switch_window(forward: bool = True) -> bool:
-    """Switch apps with native Cmd+Tab semantics, falling back to activation."""
-    if _switch_window_via_system_events(forward=forward):
-        return True
-    log.info("macos switch_window falling back to direct activation")
-    return _activate_window_direct(forward=forward)
+    """Queue one native app-switch step without blocking HID report intake."""
+    _ensure_system_switcher_worker()
+    _SWITCHER_TASKS.put(bool(forward))
+    return True
 
 
 def _front_window_title(q, pid: int | None) -> str:

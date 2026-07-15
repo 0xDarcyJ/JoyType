@@ -109,6 +109,7 @@ class AltTabAction(Action):
     _held_modifier_token: ClassVar[Optional[str]] = None
     _held_desktop: ClassVar[Optional[DesktopAdapter]] = None
     _timer: ClassVar[Optional[threading.Timer]] = None
+    _commit_generation: ClassVar[int] = 0
     _lock: ClassVar[threading.Lock] = threading.Lock()
 
     def on_press(self, ctx: "ActionContext") -> None:
@@ -134,14 +135,22 @@ class AltTabAction(Action):
             cls._timer.cancel()
         if cls._held_desktop is None:
             cls._held_desktop = desktop
-        cls._timer = threading.Timer(self.commit_ms / 1000.0, AltTabAction._commit)
+        cls._commit_generation += 1
+        generation = cls._commit_generation
+        cls._timer = threading.Timer(
+            self.commit_ms / 1000.0,
+            AltTabAction._commit,
+            args=(generation,),
+        )
         cls._timer.daemon = True
         cls._timer.start()
 
     @staticmethod
-    def _commit() -> None:
+    def _commit(expected_generation: int) -> None:
         cls = AltTabAction
         with cls._lock:
+            if expected_generation != cls._commit_generation:
+                return
             cls._timer = None
             if cls._modifier_down:
                 desktop = cls._held_desktop or ActionContext().desktop
@@ -156,6 +165,7 @@ class AltTabAction(Action):
     def panic_release(self, ctx: "ActionContext | None" = None) -> None:
         cls = AltTabAction
         with cls._lock:
+            cls._commit_generation += 1
             if cls._timer is not None:
                 cls._timer.cancel()
                 cls._timer = None
@@ -217,6 +227,7 @@ class VoiceAction(Action):
     chord: KeyChord
     mode: str = "hold"
     _held: bool = field(default=False, init=False)
+    _hold_count: int = field(default=0, init=False)
     _held_desktop: Optional[DesktopAdapter] = field(default=None, init=False)
 
     def on_press(self, ctx: "ActionContext") -> None:
@@ -225,9 +236,10 @@ class VoiceAction(Action):
             if _TIMING:
                 log.info("[TIMING] voice TOGGLE  injected @ %s", _stamp())
             return
+        self._hold_count += 1
         # Push-to-talk: hold the chord down for the duration of the press.
         if self._held:
-            return  # already down (jitter double-press) - ignore
+            return
         ctx.desktop.press_chord(self.chord.native_keys(ctx.desktop))
         self._held = True
         self._held_desktop = ctx.desktop
@@ -237,6 +249,9 @@ class VoiceAction(Action):
     def on_release(self, ctx: "ActionContext") -> None:
         if self.mode != "hold":
             return  # toggle mode latches on press only
+        self._hold_count = max(0, self._hold_count - 1)
+        if self._hold_count:
+            return
         if not self._held:
             return  # spurious release while not held - jitter, ignore
         desktop = self._held_desktop or ctx.desktop
@@ -261,6 +276,7 @@ class VoiceAction(Action):
             finally:
                 self._held = False
                 self._held_desktop = None
+                self._hold_count = 0
 
 # ---------------------------------------------------------------------------
 # Execution context (passed to every fire())

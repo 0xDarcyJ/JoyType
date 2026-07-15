@@ -239,13 +239,11 @@
       "voice": {
         "hold": [
           "lshift",
-          "lctrl",
+          "lcmd",
           "f8"
         ],
         "toggle": [
-          "lctrl",
-          "lalt",
-          "f8"
+          "fn"
         ]
       },
       "mouse": {
