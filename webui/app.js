@@ -384,6 +384,9 @@
   function onlyWindowKeys(keys, modifierKeys){
     return keys.every(k=>k==='tab' || SHIFT_KEYS.includes(k) || modifierKeys.includes(k));
   }
+  function defaultAppSwitchApps(){
+    return isMacDesktop() ? ['ChatGPT.app','Claude.app'] : ['ChatGPT.exe','Claude.exe'];
+  }
   function windowDirectionFromAction(raw){
     if(!raw || !('hotkey' in raw)) return null;
     const keys=lowerKeys(raw.hotkey);
@@ -398,10 +401,10 @@
     if(keys.length===3 && hasShift) return 'reverse';
     return null;
   }
-  function windowActionForDirection(direction){
+  function windowActionForDirection(direction, apps){
     const modifier = isMacDesktop() ? 'cmd' : 'alt';
     return direction==='reverse'
-      ? {hotkey:['shift', modifier, 'tab']}
+      ? {app_switch:[].concat(apps&&apps.length?apps:defaultAppSwitchApps())}
       : {hotkey:[modifier, 'tab']};
   }
   function normalizeHold(raw){
@@ -460,6 +463,7 @@
   }
   function actionTypeLabel(raw){
     if(!raw) return '—';
+    if('app_switch' in raw) return 'WINDOW';
     if(windowDirectionFromAction(raw)) return 'WINDOW';
     if('key' in raw || 'hotkey' in raw) return 'KEYBOARD';
     if(raw.voice===true || raw.voice_toggle===true) return 'DICTATION';
@@ -475,6 +479,7 @@
       return parts.length ? parts.join(' / ') : '—';
     }
     if('key' in raw) return keyLabel(raw.key);
+    if('app_switch' in raw) return 'APP SWITCH';
     const windowDir=windowDirectionFromAction(raw);
     if(windowDir) return windowDir==='reverse' ? 'REVERSE' : 'FORWARD';
     if('hotkey' in raw) return [].concat(raw.hotkey).map(keyLabel).join('+');
@@ -486,6 +491,11 @@
   function actionToEdit(raw){
     if(!raw) return {type:'keyboard', keys:[]};
     if('key' in raw) return {type:'keyboard', keys:[String(raw.key)]};
+    if('app_switch' in raw){
+      const spec=raw.app_switch||[];
+      const apps=Array.isArray(spec) ? spec : (spec.apps||[]);
+      return {type:'window', direction:'reverse', apps:[].concat(apps||[]).map(String)};
+    }
     const windowDir=windowDirectionFromAction(raw);
     if(windowDir) return {type:'window', direction:windowDir};
     if('hotkey' in raw) return {type:'keyboard', keys:[].concat(raw.hotkey).map(String)};
@@ -496,7 +506,7 @@
   function editToAction(ed){
     if(ed.type==='keyboard'){ const k=ed.keys||[]; if(!k.length) return null; return k.length===1?{key:k[0]}:{hotkey:k}; }
     if(ed.type==='dictation') return ed.voice==='toggle'?{voice_toggle:true}:{voice:true};
-    if(ed.type==='window') return windowActionForDirection(ed.direction);
+    if(ed.type==='window') return windowActionForDirection(ed.direction, ed.apps);
     return null;
   }
   function canonicalAction(raw){
@@ -511,13 +521,18 @@
     }
     const windowDir=windowDirectionFromAction(raw);
     if(windowDir) return windowActionForDirection(windowDir);
+    if('app_switch' in raw){
+      const spec=raw.app_switch||[];
+      const apps=Array.isArray(spec) ? spec : (spec.apps||[]);
+      return {app_switch:[].concat(apps||[]).map(String)};
+    }
     if('hotkey' in raw) return {hotkey:[].concat(raw.hotkey).map(String)};
     if('key' in raw) return {key:String(raw.key)};
     return raw;
   }
   function sameBinding(a,b){ return JSON.stringify(canonicalAction(a))===JSON.stringify(canonicalAction(b)); }
   function editLabel(ed){
-    if(ed.type==='window') return ed.direction==='reverse' ? 'REVERSE' : 'FORWARD';
+    if(ed.type==='window') return ed.direction==='reverse' ? 'APP SWITCH' : 'FORWARD';
     const a=editToAction(ed); return a?labelOf(a):'—';
   }
   function normalizeStrength(v){
@@ -1433,7 +1448,7 @@
   function renderWindowEditor(box){
     const stage=commandStage('window');
     const list=document.createElement('div'); list.className='window-command-list command-options action-card-list';
-    [['forward','WINDOW FORWARD'],['reverse','WINDOW REVERSE']].forEach(([dir,lbl])=>{
+    [['forward','WINDOW FORWARD'],['reverse','APP SWITCH']].forEach(([dir,lbl])=>{
       const row=document.createElement('button');
       row.className='window-command action-card'+(((EDIT.direction||'forward')===dir)?' active':' muted');
       row.innerHTML='<span class="action-card-copy"><strong>'+lbl+'</strong></span>';

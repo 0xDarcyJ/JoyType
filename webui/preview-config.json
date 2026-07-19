@@ -68,10 +68,9 @@
               ]
             },
             "LEFT_SR": {
-              "hotkey": [
-                "shift",
-                "alt",
-                "tab"
+              "app_switch": [
+                "ChatGPT.exe",
+                "Claude.exe"
               ]
             },
             "RIGHT_SL": {
@@ -81,10 +80,9 @@
               ]
             },
             "RIGHT_SR": {
-              "hotkey": [
-                "shift",
-                "alt",
-                "tab"
+              "app_switch": [
+                "ChatGPT.exe",
+                "Claude.exe"
               ]
             }
           }
@@ -214,10 +212,9 @@
               ]
             },
             "LEFT_SR": {
-              "hotkey": [
-                "shift",
-                "cmd",
-                "tab"
+              "app_switch": [
+                "ChatGPT.app",
+                "Claude.app"
               ]
             },
             "RIGHT_SL": {
@@ -227,10 +224,9 @@
               ]
             },
             "RIGHT_SR": {
-              "hotkey": [
-                "shift",
-                "cmd",
-                "tab"
+              "app_switch": [
+                "ChatGPT.app",
+                "Claude.app"
               ]
             }
           }

@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Iterable, Optional, Protocol
+from typing import Any, Iterable, Optional, Protocol
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +101,15 @@ class DesktopAdapter(Protocol):
     def get_foreground_window(self) -> Optional[ForegroundWindow]:
         ...
 
+    def find_app_windows(self, app_names: Iterable[str]) -> list[Any]:
+        ...
+
+    def activate_app_window(self, window: Any) -> bool:
+        ...
+
+    def switch_app(self, app_names: Iterable[str], forward: bool = True) -> bool:
+        ...
+
     def release_all_modifiers(self) -> None:
         ...
 
@@ -177,6 +186,18 @@ class WindowsDesktopAdapter:
             process_stem=fg.process_stem,
             title=fg.title,
         )
+
+    def switch_app(self, app_names: Iterable[str], forward: bool = True) -> bool:
+        from . import windows_util as wu
+        return wu.switch_app(list(app_names), forward=forward)
+
+    def find_app_windows(self, app_names: Iterable[str]) -> list[Any]:
+        from . import windows_util as wu
+        return wu.find_app_windows(list(app_names))
+
+    def activate_app_window(self, window: Any) -> bool:
+        from . import windows_util as wu
+        return wu.switch_to_app_window(window)
 
     def release_all_modifiers(self) -> None:
         from . import windows_util as wu
@@ -368,6 +389,25 @@ class MacDesktopAdapter:
             return False
         from . import macos_util as mu
         return mu.switch_window(forward=forward)
+
+    def switch_app(self, app_names: Iterable[str], forward: bool = True) -> bool:
+        if not self._accessibility_granted():
+            return False
+        from . import macos_util as mu
+        return mu.switch_app(list(app_names), forward=forward)
+
+    def find_app_windows(self, app_names: Iterable[str]) -> list[Any]:
+        try:
+            from . import macos_util as mu
+            return mu.find_app_windows(list(app_names))
+        except mu.MacOSFrameworkError:
+            return []
+
+    def activate_app_window(self, window: Any) -> bool:
+        if not self._accessibility_granted():
+            return False
+        from . import macos_util as mu
+        return mu.switch_to_app_window(window)
 
     def release_all_modifiers(self) -> None:
         if not self._accessibility_granted():

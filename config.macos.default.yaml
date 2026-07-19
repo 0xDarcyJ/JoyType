@@ -69,10 +69,10 @@ profiles:
       LEFT: {key: left}
       RIGHT: {key: right}
 
-      # macOS app/window switcher.
+      # macOS app/window switcher and focused app switch.
       LEFT_SL: {hotkey: [cmd, tab]}
-      LEFT_SR: {hotkey: [shift, cmd, tab]}
+      LEFT_SR: {app_switch: [ChatGPT.app, Claude.app]}
       RIGHT_SL: {hotkey: [cmd, tab]}
-      RIGHT_SR: {hotkey: [shift, cmd, tab]}
+      RIGHT_SR: {app_switch: [ChatGPT.app, Claude.app]}
 
     overrides: {}

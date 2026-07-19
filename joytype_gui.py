@@ -83,7 +83,15 @@ from PySide6.QtGui import (
     QGuiApplication,
     QIcon,
 )
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QLabel,
+    QMenu,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
 from PySide6.QtWebEngineCore import QWebEnginePage
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebChannel import QWebChannel
@@ -116,6 +124,8 @@ def _action_label(a) -> str:
         return "+".join(a.chord.tokens).upper()
     if isinstance(a, jactions.KeyAction):
         return a.key.upper()
+    if isinstance(a, jactions.AppSwitchAction):
+        return "APP SWITCH"
     return type(a).__name__
 
 
@@ -613,6 +623,132 @@ class LoggingWebEnginePage(QWebEnginePage):
         )
 
 
+class AppSwitchOverlay(QWidget):
+    """Small transient overlay for APP SWITCH candidates."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowTitle("JoyType App Switch")
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self._frame = QFrame(self)
+        self._frame.setObjectName("appSwitchFrame")
+        outer.addWidget(self._frame)
+
+        self._layout = QVBoxLayout(self._frame)
+        self._layout.setContentsMargins(12, 10, 12, 10)
+        self._layout.setSpacing(4)
+
+        self._title = QLabel("APP SWITCH", self._frame)
+        self._title.setObjectName("appSwitchTitle")
+        self._layout.addWidget(self._title)
+        self._labels: list[QLabel] = []
+
+        self.setStyleSheet(
+            """
+            QFrame#appSwitchFrame {
+                background: rgba(30, 30, 46, 225);
+                border: 1px solid rgba(130, 140, 170, 150);
+                border-radius: 8px;
+            }
+            QLabel#appSwitchTitle {
+                color: #cdd6f4;
+                font: 600 10pt "Microsoft YaHei UI";
+                padding: 0 4px 5px 4px;
+            }
+            QLabel[entry="true"] {
+                color: #cdd6f4;
+                font: 10pt "Microsoft YaHei UI";
+                padding: 5px 10px;
+                border-radius: 5px;
+            }
+            QLabel[selected="true"] {
+                background: rgba(89, 99, 130, 220);
+                color: #ffffff;
+                font-weight: 700;
+            }
+            QLabel[selected="false"] {
+                background: transparent;
+            }
+            """
+        )
+
+    @Slot(str)
+    def show_payload(self, payload_json: str) -> None:
+        try:
+            payload = json.loads(payload_json)
+        except Exception:
+            return
+        if payload.get("hide"):
+            self.hide()
+            return
+        windows = payload.get("windows") or []
+        index = int(payload.get("index", -1))
+        if not windows:
+            self.hide()
+            return
+        self._set_items(windows, index)
+        self.adjustSize()
+        self._position()
+        self.show()
+        self.raise_()
+        self._hide_timer.start(1200)
+
+    def _set_items(self, windows: list[dict], index: int) -> None:
+        for label in self._labels:
+            self._layout.removeWidget(label)
+            label.deleteLater()
+        self._labels.clear()
+
+        for i, window in enumerate(windows):
+            process = str(window.get("matched") or window.get("process") or "").strip()
+            title = str(window.get("title") or "").strip()
+            text = process
+            if title:
+                text = f"{process}  -  {title}" if process else title
+            if len(text) > 80:
+                text = text[:77] + "..."
+            label = QLabel(text, self._frame)
+            label.setProperty("entry", True)
+            label.setProperty("selected", i == index)
+            label.setMinimumWidth(360)
+            self._layout.addWidget(label)
+            self._labels.append(label)
+            label.style().unpolish(label)
+            label.style().polish(label)
+
+    def _position(self) -> None:
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        x = geo.x() + (geo.width() - self.width()) // 2
+        y = geo.y() + max(80, geo.height() // 5)
+        self.move(x, y)
+
+
+class AppSwitchOverlayPresenter(QObject):
+    showRequested = Signal(str)
+
+    def __init__(self, overlay: AppSwitchOverlay) -> None:
+        super().__init__()
+        self.showRequested.connect(overlay.show_payload)
+
+    def publish(self, payload: dict) -> None:
+        self.showRequested.emit(json.dumps(payload, ensure_ascii=False))
+
+
 def _apply_macos_rounded_window(view: QWebEngineView, log: logging.Logger) -> None:
     """Use AppKit layer clipping so macOS corners stay anti-aliased."""
     if sys.platform != "darwin":
@@ -708,6 +844,12 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
     if ICON.exists():
         app.setWindowIcon(QIcon(str(ICON)))
+    app_switch_overlay = AppSwitchOverlay()
+    app_switch_presenter = AppSwitchOverlayPresenter(app_switch_overlay)
+    jactions.add_app_switch_observer(app_switch_presenter.publish)
+    app.aboutToQuit.connect(
+        lambda: jactions.remove_app_switch_observer(app_switch_presenter.publish)
+    )
 
     sdl_pump_backend = None
     sdl_battery_fallback = None

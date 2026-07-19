@@ -52,6 +52,8 @@ haptics:
 # Action shapes:
 #   {key: enter}                      single key
 #   {hotkey: [ctrl, c]}               chord (keys held together, then released)
+#   {app_switch: [ChatGPT.exe, Claude.exe]}
+#                                      cycle visible windows from only these apps
 #   {voice: true}                     push-to-talk dictation (voice.hold_hotkey)
 #   {voice_toggle: true}              toggle dictation (voice.toggle_hotkey)
 #   {triggers: {press: {...}, double: {...}, hold: {after_ms: 350, action: {...}}}}
@@ -88,9 +90,9 @@ profiles:
       LEFT: {key: left}
       RIGHT: {key: right}
       LEFT_SL: {hotkey: [alt, tab]}         # window forward
-      LEFT_SR: {hotkey: [shift, alt, tab]}  # window reverse
+      LEFT_SR: {app_switch: [ChatGPT.exe, Claude.exe]} # app switch
       RIGHT_SL: {hotkey: [alt, tab]}        # window forward
-      RIGHT_SR: {hotkey: [shift, alt, tab]} # window reverse
+      RIGHT_SR: {app_switch: [ChatGPT.exe, Claude.exe]} # app switch
 
     # ---- Per-app overrides --------------------------------------------------
     # Each override inherits every unlisted button from the base layer above.

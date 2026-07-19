@@ -14,6 +14,7 @@ JoyType maps the controls physically present on each supported device to keyboar
 - Send common coding/chat actions like Enter, arrows, Escape, and window switching.
 - Edit mappings in a visual Joy-Con UI instead of memorizing raw config.
 - Use profile layers to keep one clean base profile and add per-app overrides only where they help.
+- Switch directly between a focused set of apps, such as ChatGPT and Claude, with the APP SWITCH action.
 - Tune click feedback, double-tap timing, hold timing, and stick pointer sensitivity from the Config view.
 - When multiple devices are connected, choose one from the device-name menu in the center workspace; a single connected device is shown as plain text.
 
@@ -70,7 +71,7 @@ Windows starter profile:
 | PLUS | Tab |
 | CAPTURE / HOME | Escape |
 | LEFT_SL / RIGHT_SL | Window forward |
-| LEFT_SR / RIGHT_SR | Window reverse |
+| LEFT_SR / RIGHT_SR | App switch between ChatGPT and Claude |
 
 macOS starter profile:
 
@@ -85,7 +86,7 @@ macOS starter profile:
 | X | Command+C |
 | Y | Command+V |
 | LEFT_SL / RIGHT_SL | Window forward |
-| LEFT_SR / RIGHT_SR | Window reverse |
+| LEFT_SR / RIGHT_SR | App switch between ChatGPT and Claude |
 
 Voice buttons trigger configurable hotkeys for your existing dictation tool.
 Windows defaults to `LeftShift + LeftCtrl + F8` for push-to-talk and
@@ -117,6 +118,14 @@ recreate their mappings for an ordinary app update. JoyType migrates only exact
 older starter shortcut values; custom shortcuts and mappings remain unchanged.
 
 Most settings can be edited from the UI, including profile overrides, actions, Tune settings, and stick pointer behavior. `config.yaml` is still there for advanced edits and backup.
+
+The `APP SWITCH` action cycles only through visible windows owned by configured
+apps instead of opening the full OS window switcher. In YAML it is written as
+`{app_switch: [ChatGPT.exe, Claude.exe]}` on Windows or
+`{app_switch: [ChatGPT.app, Claude.app]}` on macOS. A short press jumps to the
+next matching window; holding the button shows JoyType's candidate overlay and
+advances through the list until release. On macOS, JoyType activates the owning
+app for the selected visible window.
 
 When running from source, JoyType writes ignored `config.local.yaml` from the checked-in `config.default.yaml`, so local settings stay separate from the release default.
 

@@ -16,11 +16,14 @@ users coming from other Python automation tools feel at home.
 from __future__ import annotations
 
 import ctypes
+import logging
 import re
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Iterable, Optional
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Win32 bindings
@@ -147,6 +150,21 @@ user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 user32.GetWindowTextW.restype = ctypes.c_int
 user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
 user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsIconic.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.ShowWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+user32.AttachThreadInput.restype = wintypes.BOOL
+
+kernel32.GetCurrentThreadId.argtypes = ()
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 # Cursor position (we set absolute moves relative to current)
 user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
@@ -155,6 +173,14 @@ user32.SetCursorPos.argtypes = (wintypes.INT, wintypes.INT)
 user32.SetCursorPos.restype = wintypes.BOOL
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+SW_RESTORE = 9
+WNDENUMPROC = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+)
+user32.EnumWindows.argtypes = (WNDENUMPROC, wintypes.LPARAM)
+user32.EnumWindows.restype = wintypes.BOOL
+
+_APP_SWITCH_CURSORS: dict[tuple[str, ...], int] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +576,178 @@ def get_foreground_window() -> Optional[ForegroundWindow]:
     title = _query_window_title(hwnd)
     stem = name.rsplit(".", 1)[0] if name else ""
     return ForegroundWindow(process_name=name, process_stem=stem, title=title)
+
+
+# ---------------------------------------------------------------------------
+# App-window switching
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AppWindow:
+    hwnd: int
+    process_name: str
+    process_stem: str
+    title: str
+    process_path: str = ""
+    matched_name: str = ""
+
+
+def _query_process_image(pid: int) -> tuple[str, str]:
+    """Return ``(exe_name, full_path)`` for a process, lowercase name."""
+    if pid == 0:
+        return "", ""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return "", ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(handle, False, buf, ctypes.byref(size)):
+            path = buf.value
+            return path.rsplit("\\", 1)[-1].lower(), path
+        return "", ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _query_process_image_for_hwnd(hwnd: int) -> tuple[str, str]:
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _query_process_image(pid.value)
+
+
+def _app_name_matches(
+    process_name: str,
+    process_stem: str,
+    process_path: str,
+    wanted: set[str],
+    wanted_stems: set[str],
+) -> str:
+    del process_path
+    if process_name in wanted:
+        return process_name
+    if process_stem in wanted_stems:
+        return process_stem
+    return ""
+
+
+def _find_app_windows(app_names: Iterable[str]) -> list[AppWindow]:
+    requested = [str(name).strip().lower() for name in app_names if str(name).strip()]
+    if not requested:
+        return []
+    wanted = set(requested)
+    wanted_stems = {name.rsplit(".", 1)[0] for name in requested}
+    order = {name: i for i, name in enumerate(requested)}
+    order.update({name.rsplit(".", 1)[0]: i for i, name in enumerate(requested)})
+    windows: list[AppWindow] = []
+
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        title = _query_window_title(hwnd)
+        if not title:
+            return True
+        process_name, process_path = _query_process_image_for_hwnd(hwnd)
+        if not process_name:
+            return True
+        process_stem = process_name.rsplit(".", 1)[0]
+        matched_name = _app_name_matches(
+            process_name,
+            process_stem,
+            process_path,
+            wanted,
+            wanted_stems,
+        )
+        if not matched_name:
+            return True
+        windows.append(
+            AppWindow(
+                hwnd,
+                process_name,
+                process_stem,
+                title,
+                process_path,
+                matched_name,
+            )
+        )
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(callback), 0)
+    windows.sort(
+        key=lambda w: (
+            order.get(
+                w.matched_name,
+                order.get(w.process_name, order.get(w.process_stem, len(order))),
+            ),
+            w.title.lower(),
+            w.hwnd,
+        )
+    )
+    return windows
+
+
+def find_app_windows(app_names: Iterable[str]) -> list[AppWindow]:
+    """Enumerate visible app windows in JoyHarness-compatible order."""
+    return _find_app_windows(app_names)
+
+
+def _set_foreground_window(hwnd: int) -> bool:
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+
+    foreground_hwnd = user32.GetForegroundWindow()
+    foreground_tid = user32.GetWindowThreadProcessId(foreground_hwnd, None)
+    current_tid = kernel32.GetCurrentThreadId()
+    attached = False
+    try:
+        if foreground_tid and foreground_tid != current_tid:
+            attached = bool(user32.AttachThreadInput(current_tid, foreground_tid, True))
+        user32.BringWindowToTop(hwnd)
+        return bool(user32.SetForegroundWindow(hwnd))
+    finally:
+        if attached:
+            user32.AttachThreadInput(current_tid, foreground_tid, False)
+
+
+def switch_to_app_window(window: AppWindow | int) -> bool:
+    """Bring an app window to the foreground."""
+    hwnd = window.hwnd if isinstance(window, AppWindow) else int(window)
+    return _set_foreground_window(hwnd)
+
+
+def switch_app(app_names: Iterable[str], forward: bool = True) -> bool:
+    """Cycle visible windows for configured apps such as ChatGPT.exe."""
+    key = tuple(str(name).strip().lower() for name in app_names if str(name).strip())
+    windows = _find_app_windows(key)
+    if not windows:
+        _APP_SWITCH_CURSORS.pop(key, None)
+        log.info("app switch no visible windows for apps=%s", list(key))
+        return False
+    current = user32.GetForegroundWindow()
+    current_index = next(
+        (i for i, window in enumerate(windows) if window.hwnd == current),
+        None,
+    )
+    step = 1 if forward else -1
+    if current_index is not None:
+        base_index = current_index
+    else:
+        base_index = _APP_SWITCH_CURSORS.get(key, -1 if forward else 0)
+    target_index = (base_index + step) % len(windows)
+    target = windows[target_index]
+    _APP_SWITCH_CURSORS[key] = target_index
+    ok = _set_foreground_window(target.hwnd)
+    log.info(
+        "app switch candidates=%d target=%d/%d process=%s hwnd=%s title=%r ok=%s",
+        len(windows),
+        target_index + 1,
+        len(windows),
+        target.process_name,
+        target.hwnd,
+        target.title,
+        ok,
+    )
+    return ok
 
 
 # ---------------------------------------------------------------------------

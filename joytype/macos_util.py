@@ -14,7 +14,7 @@ from pathlib import Path
 import queue
 import subprocess
 import threading
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 log = logging.getLogger(__name__)
 
@@ -234,6 +234,7 @@ _SWITCHER_COMMAND_HELD = False
 _SWITCHER_TASKS: queue.Queue[bool] = queue.Queue()
 _SWITCHER_WORKER_LOCK = threading.Lock()
 _SWITCHER_WORKER: threading.Thread | None = None
+_APP_SWITCH_CURSORS: dict[tuple[str, ...], int] = {}
 
 
 def resolve_key(name: str) -> int:
@@ -468,6 +469,18 @@ class ForegroundWindow:
     title: str
 
 
+@dataclass(frozen=True)
+class AppWindow:
+    app: Any
+    pid: int
+    process_name: str
+    process_stem: str
+    title: str
+    bundle_id: str = ""
+    matched_name: str = ""
+    window_id: int = 0
+
+
 def _frontmost_app():
     appkit = _import_appkit()
     workspace = appkit.NSWorkspace.sharedWorkspace()
@@ -517,6 +530,39 @@ def _app_bundle_id(app) -> str:
         return ""
 
 
+def _normalized_app_names(app) -> set[str]:
+    names: set[str] = set()
+    process_name = _app_process_name(app)
+    if process_name:
+        names.add(process_name)
+        names.add(Path(process_name).stem)
+        if process_name.endswith(".app"):
+            names.add(process_name[:-4])
+    bundle_id = _app_bundle_id(app)
+    if bundle_id:
+        names.add(bundle_id.lower())
+        names.add(bundle_id.rsplit(".", 1)[-1].lower())
+    try:
+        localized = str(app.localizedName() or "").strip().lower()
+    except Exception:
+        localized = ""
+    if localized:
+        names.add(localized)
+        names.add(Path(localized).stem)
+    return {name for name in names if name}
+
+
+def _requested_app_names(app_names: Iterable[str]) -> tuple[list[str], set[str]]:
+    requested = [str(name).strip().lower() for name in app_names if str(name).strip()]
+    aliases: set[str] = set()
+    for name in requested:
+        aliases.add(name)
+        aliases.add(Path(name).stem)
+        if name.endswith(".exe") or name.endswith(".app"):
+            aliases.add(name[:-4])
+    return requested, {alias for alias in aliases if alias}
+
+
 def _regular_app_for_pid(appkit, pid: int):
     running_app = getattr(appkit, "NSRunningApplication", None)
     if running_app is None:
@@ -536,6 +582,13 @@ def _regular_app_for_pid(appkit, pid: int):
     except Exception:
         pass
     return app
+
+
+def _app_name_matches(app, wanted: set[str]) -> str:
+    for candidate in _normalized_app_names(app):
+        if candidate in wanted:
+            return candidate
+    return ""
 
 
 def _ordered_window_apps(q, appkit) -> list:
@@ -566,6 +619,75 @@ def _ordered_window_apps(q, appkit) -> list:
         seen.add(pid)
         apps.append(app)
     return apps
+
+
+def _find_app_windows(app_names: Iterable[str]) -> list[AppWindow]:
+    requested, wanted = _requested_app_names(app_names)
+    if not requested:
+        return []
+    order = {name: i for i, name in enumerate(requested)}
+    order.update({Path(name).stem: i for i, name in enumerate(requested)})
+    q = _import_quartz()
+    appkit = _import_appkit()
+    windows = q.CGWindowListCopyWindowInfo(
+        q.kCGWindowListOptionOnScreenOnly | q.kCGWindowListExcludeDesktopElements,
+        q.kCGNullWindowID,
+    )
+    matches: list[AppWindow] = []
+    seen: set[tuple[int, str, int]] = set()
+    for window in windows or ():
+        if window.get(q.kCGWindowLayer) != 0:
+            continue
+        try:
+            pid = int(window.get(q.kCGWindowOwnerPID))
+        except (TypeError, ValueError):
+            continue
+        app = _regular_app_for_pid(appkit, pid)
+        if app is None:
+            continue
+        matched_name = _app_name_matches(app, wanted)
+        if not matched_name:
+            continue
+        title = str(window.get(q.kCGWindowName) or "").strip()
+        if not title:
+            continue
+        try:
+            window_id = int(window.get(q.kCGWindowNumber) or 0)
+        except (TypeError, ValueError):
+            window_id = 0
+        key = (pid, title, window_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        process_name = _app_process_name(app)
+        matches.append(
+            AppWindow(
+                app=app,
+                pid=pid,
+                process_name=process_name,
+                process_stem=Path(process_name).stem if process_name else "",
+                title=title,
+                bundle_id=_app_bundle_id(app),
+                matched_name=matched_name,
+                window_id=window_id,
+            )
+        )
+    matches.sort(
+        key=lambda w: (
+            order.get(
+                w.matched_name,
+                order.get(w.process_name, order.get(w.process_stem, len(order))),
+            ),
+            w.title.lower(),
+            w.window_id,
+        )
+    )
+    return matches
+
+
+def find_app_windows(app_names: Iterable[str]) -> list[AppWindow]:
+    """Enumerate visible windows whose owning app matches configured names."""
+    return _find_app_windows(app_names)
 
 
 def _activate_app(appkit, app) -> bool:
@@ -608,6 +730,50 @@ def _activate_app(appkit, app) -> bool:
         return bool(app.activateWithOptions_(options))
     except Exception:
         return False
+
+
+def switch_to_app_window(window: AppWindow) -> bool:
+    """Bring a matched macOS app/window candidate to the foreground."""
+    appkit = _import_appkit()
+    app = getattr(window, "app", None)
+    if app is None:
+        return False
+    ok = _activate_app(appkit, app)
+    log.info(
+        "macos app switch activate process=%s bundle=%s title=%r window_id=%s ok=%s",
+        getattr(window, "process_name", ""),
+        getattr(window, "bundle_id", ""),
+        getattr(window, "title", ""),
+        getattr(window, "window_id", 0),
+        ok,
+    )
+    return ok
+
+
+def switch_app(app_names: Iterable[str], forward: bool = True) -> bool:
+    """Cycle visible windows for configured apps such as ChatGPT or Claude."""
+    requested, _wanted = _requested_app_names(app_names)
+    key = tuple(requested)
+    windows = _find_app_windows(key)
+    if not windows:
+        _APP_SWITCH_CURSORS.pop(key, None)
+        log.info("macos app switch no visible windows for apps=%s", list(key))
+        return False
+    front_app = _frontmost_app()
+    front_pid = _app_pid(front_app)
+    current_index = next(
+        (i for i, window in enumerate(windows) if window.pid == front_pid),
+        None,
+    )
+    step = 1 if forward else -1
+    if current_index is not None:
+        base_index = current_index
+    else:
+        base_index = _APP_SWITCH_CURSORS.get(key, -1 if forward else 0)
+    target_index = (base_index + step) % len(windows)
+    target = windows[target_index]
+    _APP_SWITCH_CURSORS[key] = target_index
+    return switch_to_app_window(target)
 
 
 def _run_osascript(script: str) -> bool:
