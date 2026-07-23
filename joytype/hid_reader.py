@@ -29,6 +29,10 @@ import logging
 import time
 from typing import Callable, Iterator, Optional
 
+from .device_definition import (
+    JOYCON_L_DEVICE_DEFINITION,
+    JOYCON_R_DEVICE_DEFINITION,
+)
 from .state import Button, ControllerState, StickState
 
 log = logging.getLogger(__name__)
@@ -205,8 +209,8 @@ def find_controller():
 def controller_kind(product_id: int) -> str:
     """Human-readable name for a Joy-Con PID."""
     return {
-        JOYCON_L_PRODUCT_ID: "Joy-Con (L)",
-        JOYCON_R_PRODUCT_ID: "Joy-Con (R)",
+        JOYCON_L_PRODUCT_ID: JOYCON_L_DEVICE_DEFINITION.family.display_name,
+        JOYCON_R_PRODUCT_ID: JOYCON_R_DEVICE_DEFINITION.family.display_name,
     }.get(product_id, f"Nintendo 0x{product_id:04x}")
 
 

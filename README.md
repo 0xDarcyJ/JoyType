@@ -21,27 +21,22 @@ JoyType maps the controls physically present on each supported device to keyboar
 
 ![IINE Gamebrick Mini connected alongside Joy-Con L and Joy-Con R](assets/joytype-iine-multi-device.png)
 
-JoyType v0.0.5 supports the IINE Gamebrick Mini's A, B, and four d-pad
-directions. Joy-Con L, Joy-Con R, and IINE can stay connected together. Open
+JoyType supports the IINE Gamebrick Mini's A, B, and four d-pad directions.
+Joy-Con L, Joy-Con R, and IINE can stay connected together. Open
 the device menu to choose which controller is shown and configured; this does
 not disable the other connected devices. Both platforms show the IINE's live
 battery level.
 
-Simultaneous Joy-Con L + Joy-Con R + IINE use is experimental on macOS in
-v0.0.5. To keep Bluetooth input responsive with all three connected, JoyType
+Simultaneous Joy-Con L + Joy-Con R + IINE use is experimental on macOS. To keep
+Bluetooth input responsive with all three connected, JoyType
 keeps one Joy-Con in full analog mode and switches the active side when the
 other Joy-Con is used. The first input after a side switch can take a fraction
 of a second, and a very short tap may need to be repeated. This limitation
 applies only to the three-device combination on macOS.
 
-On macOS, Joy-Con L, Joy-Con R, and the exact verified IINE Wireless Controller
-interface share one Cocoa-owned native HID manager. JoyType does not create
-parallel hidapi or SDL controller readers there; IINE power status still comes
-from its BLE Battery Service.
-
 ## Download
 
-Download the latest JoyType release from [GitHub Releases](https://github.com/0xDarcyJ/JoyType/releases/latest). JoyType v0.0.5 is available as `JoyType-v0.0.5-windows-x64.zip` for Windows and `JoyType-v0.0.5-macos-arm64.dmg` for Apple silicon Macs.
+Download the current Windows zip or Apple silicon macOS DMG from [GitHub Releases](https://github.com/0xDarcyJ/JoyType/releases/latest).
 Pair your supported device in your operating system's Bluetooth settings before launching JoyType. Voice actions trigger configurable hotkeys for your own dictation tool.
 
 ## Quick Start
@@ -118,15 +113,15 @@ older starter shortcut values; custom shortcuts and mappings remain unchanged.
 
 Most settings can be edited from the UI, including profile overrides, actions, Tune settings, and stick pointer behavior. `config.yaml` is still there for advanced edits and backup.
 
-When running from source, JoyType writes ignored `config.local.yaml` from the checked-in `config.default.yaml`, so local settings stay separate from the release default.
+When running from source, JoyType writes `config.local.yaml` from the checked-in `config.default.yaml`, so local settings stay separate from the release default.
 
 ## macOS Notes
 
-The v0.0.5 macOS build is an Apple silicon preview distributed as a DMG. It is not notarized yet, so macOS may require an Open Anyway step the first time you launch it.
+The macOS build is an Apple silicon preview distributed as a DMG. It is not notarized yet, so macOS may require an Open Anyway step the first time you launch it.
 
 JoyType must be granted Accessibility permission before it can send keyboard, mouse, or window-switching actions. Grant the exact installed app at `/Applications/JoyType.app`; approving a copy from the DMG volume or a development build does not authorize the installed app.
 
-After replacing JoyType with a rebuilt or re-downloaded preview app, macOS may ask for Accessibility approval again. This is expected for the current unsigned preview.
+After replacing JoyType with a rebuilt or re-downloaded app, macOS may ask for Accessibility approval again. This is expected for the current unsigned build.
 
 The Accessibility prompt is separate from JoyType settings. Reauthorizing a
 replacement app does not reset the configuration stored under Application

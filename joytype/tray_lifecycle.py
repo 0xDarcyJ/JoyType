@@ -5,6 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 
 
+def restore_tray_window(window) -> None:
+    """Restore a fixed-size tray window in its normal state.
+
+    A hidden window can still retain a maximized native state after a system
+    menu action. Calling ``show()`` would preserve that state and leave the
+    fixed-size WebEngine surface surrounded by unpainted space.
+    """
+    window.showNormal()
+    window.raise_()
+    window.activateWindow()
+
+
 class CloseToTrayController:
     """Decide whether a window close means hide-to-tray or real shutdown."""
 

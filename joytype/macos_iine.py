@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .device_definition import IINE_MINI_DEVICE_DEFINITION
 from .state import Button, ControllerState
 
 
@@ -11,14 +12,7 @@ IINE_MANUFACTURER = "zhuhai_jieli"
 IINE_PRODUCT_NAME = "wireless controller"
 # Preserve the v0.0.5 preview identity across the input-transport repair.
 IINE_DEVICE_ID = "iine-hid:4353:9b09"
-IINE_CONTROLS = (
-    Button.A.value,
-    Button.B.value,
-    Button.UP.value,
-    Button.DOWN.value,
-    Button.LEFT.value,
-    Button.RIGHT.value,
-)
+IINE_CONTROLS = IINE_MINI_DEVICE_DEFINITION.family.controls
 IINE_IOHID_MATCHING = {
     "VendorID": IINE_VENDOR_ID,
     "ProductID": IINE_PRODUCT_ID,

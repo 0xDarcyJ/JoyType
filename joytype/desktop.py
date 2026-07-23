@@ -1,4 +1,4 @@
-"""Desktop adapter seam for OS-specific actions."""
+"""Desktop Effects seam for operating-system action execution."""
 
 from __future__ import annotations
 
@@ -8,13 +8,12 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Iterable, Optional, Protocol
+from typing import Iterable, Protocol
 
 log = logging.getLogger(__name__)
 
 DESKTOP_CAP_KEY_INPUT = "desktop.key_input"
 DESKTOP_CAP_MOUSE_INPUT = "desktop.mouse_input"
-DESKTOP_CAP_FOREGROUND_WINDOW = "desktop.foreground_window"
 DESKTOP_CAP_HIGH_RES_TIMER = "desktop.high_res_timer"
 DESKTOP_CAP_TEXT_INPUT = "desktop.text_input"
 
@@ -26,13 +25,6 @@ class PermissionStatus:
     granted: bool
     required: bool = True
     detail: str = ""
-
-
-@dataclass(frozen=True)
-class ForegroundWindow:
-    process_name: str
-    process_stem: str
-    title: str
 
 
 @dataclass(frozen=True)
@@ -54,11 +46,9 @@ class KeyChord:
             raise TypeError(f"hotkey must be a string or list, got {type(spec)}")
         return cls(tuple(tokens))
 
-    def native_keys(self, desktop: "DesktopAdapter") -> list[int]:
-        return [desktop.resolve_key(token) for token in self.tokens]
+class DesktopEffects(Protocol):
+    """Execute platform effects without exposing context or capture I/O."""
 
-
-class DesktopAdapter(Protocol):
     platform_id: str
     capabilities: tuple[str, ...]
 
@@ -68,7 +58,7 @@ class DesktopAdapter(Protocol):
     def resolve_key(self, token: str) -> int:
         ...
 
-    def key_name(self, native_key: int) -> str | None:
+    def supports_key(self, token: str) -> bool:
         ...
 
     def press_key(self, native_key: int) -> None:
@@ -89,6 +79,19 @@ class DesktopAdapter(Protocol):
     def tap_chord(self, native_keys: Iterable[int]) -> None:
         ...
 
+    def step_window_switcher(
+        self,
+        *,
+        forward: bool,
+        modifier: str,
+        tab: str,
+        shift: str,
+    ) -> None:
+        ...
+
+    def commit_window_switcher(self) -> None:
+        ...
+
     def move_mouse_relative(self, dx: int, dy: int) -> None:
         ...
 
@@ -96,9 +99,6 @@ class DesktopAdapter(Protocol):
         ...
 
     def click_mouse(self, button: str) -> None:
-        ...
-
-    def get_foreground_window(self) -> Optional[ForegroundWindow]:
         ...
 
     def release_all_modifiers(self) -> None:
@@ -111,14 +111,16 @@ class DesktopAdapter(Protocol):
         ...
 
 
-class WindowsDesktopAdapter:
+class WindowsDesktopEffects:
     platform_id = "win32"
     capabilities = (
         DESKTOP_CAP_KEY_INPUT,
         DESKTOP_CAP_MOUSE_INPUT,
-        DESKTOP_CAP_FOREGROUND_WINDOW,
         DESKTOP_CAP_HIGH_RES_TIMER,
     )
+
+    def __init__(self) -> None:
+        self._window_switch_modifier: int | None = None
 
     def permission_status(self) -> tuple[PermissionStatus, ...]:
         return ()
@@ -127,9 +129,12 @@ class WindowsDesktopAdapter:
         from . import windows_util as wu
         return wu.resolve_vk(token)
 
-    def key_name(self, native_key: int) -> str | None:
-        from . import windows_util as wu
-        return wu.vk_to_name(native_key)
+    def supports_key(self, token: str) -> bool:
+        try:
+            self.resolve_key(token)
+        except KeyError:
+            return False
+        return True
 
     def press_key(self, native_key: int) -> None:
         from . import windows_util as wu
@@ -155,6 +160,41 @@ class WindowsDesktopAdapter:
         from . import windows_util as wu
         wu.tap_chord(native_keys)
 
+    def step_window_switcher(
+        self,
+        *,
+        forward: bool,
+        modifier: str,
+        tab: str,
+        shift: str,
+    ) -> None:
+        modifier_key = self.resolve_key(modifier)
+        if self._window_switch_modifier != modifier_key:
+            self.commit_window_switcher()
+            self._window_switch_modifier = modifier_key
+            try:
+                self.press_key(modifier_key)
+            except Exception:
+                try:
+                    self.release_key(modifier_key)
+                except Exception:
+                    log.exception(
+                        "Windows window-switch modifier rollback failed for %s",
+                        modifier_key,
+                    )
+                self._window_switch_modifier = None
+                raise
+        if forward:
+            self.tap_key(self.resolve_key(tab))
+        else:
+            self.tap_chord((self.resolve_key(shift), self.resolve_key(tab)))
+
+    def commit_window_switcher(self) -> None:
+        modifier = self._window_switch_modifier
+        self._window_switch_modifier = None
+        if modifier is not None:
+            self.release_key(modifier)
+
     def move_mouse_relative(self, dx: int, dy: int) -> None:
         from . import windows_util as wu
         wu.move_mouse_relative(dx, dy)
@@ -167,19 +207,9 @@ class WindowsDesktopAdapter:
         from . import windows_util as wu
         wu.click_mouse(button)
 
-    def get_foreground_window(self) -> Optional[ForegroundWindow]:
-        from . import windows_util as wu
-        fg = wu.get_foreground_window()
-        if fg is None:
-            return None
-        return ForegroundWindow(
-            process_name=fg.process_name,
-            process_stem=fg.process_stem,
-            title=fg.title,
-        )
-
     def release_all_modifiers(self) -> None:
         from . import windows_util as wu
+        self._window_switch_modifier = None
         wu.release_all_modifiers()
 
     def begin_high_res_timer(self, period_ms: int = 1) -> None:
@@ -191,13 +221,12 @@ class WindowsDesktopAdapter:
         wu.end_high_res_timer(period_ms)
 
 
-class MacDesktopAdapter:
+class MacDesktopEffects:
     _ACCESSIBILITY_CACHE_S = 2.0
     platform_id = "darwin"
     capabilities = (
         DESKTOP_CAP_KEY_INPUT,
         DESKTOP_CAP_MOUSE_INPUT,
-        DESKTOP_CAP_FOREGROUND_WINDOW,
     )
 
     def __init__(self) -> None:
@@ -291,9 +320,12 @@ class MacDesktopAdapter:
         from . import macos_util as mu
         return mu.resolve_key(token)
 
-    def key_name(self, native_key: int) -> str | None:
-        from . import macos_util as mu
-        return mu.key_to_name(native_key)
+    def supports_key(self, token: str) -> bool:
+        try:
+            self.resolve_key(token)
+        except KeyError:
+            return False
+        return True
 
     def press_key(self, native_key: int) -> None:
         if not self._accessibility_granted():
@@ -349,25 +381,25 @@ class MacDesktopAdapter:
         from . import macos_util as mu
         mu.click_mouse(button)
 
-    def get_foreground_window(self) -> Optional[ForegroundWindow]:
-        from . import macos_util as mu
-        try:
-            fg = mu.get_foreground_window()
-        except mu.MacOSFrameworkError:
-            return None
-        if fg is None:
-            return None
-        return ForegroundWindow(
-            process_name=fg.process_name,
-            process_stem=fg.process_stem,
-            title=fg.title,
-        )
-
-    def switch_window(self, forward: bool = True) -> bool:
+    def step_window_switcher(
+        self,
+        *,
+        forward: bool,
+        modifier: str,
+        tab: str,
+        shift: str,
+    ) -> None:
+        del modifier, tab, shift
         if not self._accessibility_granted():
-            return False
+            return
         from . import macos_util as mu
-        return mu.switch_window(forward=forward)
+        mu.step_window_switcher(forward=forward)
+
+    def commit_window_switcher(self) -> None:
+        if not self._accessibility_granted():
+            return
+        from . import macos_util as mu
+        mu.commit_window_switcher()
 
     def release_all_modifiers(self) -> None:
         if not self._accessibility_granted():
@@ -384,10 +416,10 @@ class MacDesktopAdapter:
         mu.end_high_res_timer(period_ms)
 
 
-def create_desktop_adapter(platform: str | None = None) -> DesktopAdapter:
+def create_desktop_effects(platform: str | None = None) -> DesktopEffects:
     platform_id = platform or sys.platform
     if platform_id == "win32":
-        return WindowsDesktopAdapter()
+        return WindowsDesktopEffects()
     if platform_id == "darwin":
-        return MacDesktopAdapter()
+        return MacDesktopEffects()
     raise RuntimeError(f"Unsupported desktop platform: {platform_id}")

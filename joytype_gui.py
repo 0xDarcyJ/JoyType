@@ -10,12 +10,14 @@ Run:  python joytype_gui.py
 from __future__ import annotations
 
 from ctypes import c_void_p
+from dataclasses import replace
 import importlib
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 import sys
+import time
 from pathlib import Path
 
 
@@ -89,34 +91,25 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebChannel import QWebChannel
 
 from joytype import __version__
-from joytype.daemon import ControllerDaemon, DaemonStatus
+from joytype.application_core import (
+    ApplicationCore,
+    ApplicationSnapshot,
+)
+from joytype.application_facade import (
+    APPLICATION_FACADE_VERSION,
+    ApplicationFacade,
+)
+from joytype.daemon import ControllerDaemon
 from joytype.device import create_device_adapter
-from joytype import actions as jactions
+from joytype.host_key_capture import (
+    HostKeyCapture,
+    HostKeyCaptureAdapter,
+    NativeKeyEvent,
+    create_host_key_capture_adapter,
+)
 from joytype import config_writer
 from joytype import paths as jpaths
-from joytype.tray_lifecycle import CloseToTrayController
-from joytype.state import Button
-
-# Joy-Con L buttons shown/editable in the UI (the stick is handled separately).
-JOYCON_L_BUTTONS = [
-    "ZL", "L", "UP", "DOWN", "LEFT", "RIGHT",
-    "MINUS", "CAPTURE", "L3", "LEFT_SL", "LEFT_SR",
-]
-
-
-def _action_label(a) -> str:
-    """Short human label for a bound action (for the UI)."""
-    if a is None:
-        return "—"
-    if hasattr(a, "press") and hasattr(a, "double") and hasattr(a, "hold"):
-        return _action_label(a.press)
-    if isinstance(a, jactions.VoiceAction):
-        return "PUSH-TO-TALK" if a.mode == "hold" else "DICTATION"
-    if isinstance(a, jactions.ChordAction):
-        return "+".join(a.chord.tokens).upper()
-    if isinstance(a, jactions.KeyAction):
-        return a.key.upper()
-    return type(a).__name__
+from joytype.tray_lifecycle import CloseToTrayController, restore_tray_window
 
 
 # Resolve assets for both source and packaged runs. Bundled web assets
@@ -184,94 +177,201 @@ class Bridge(QObject):
     QWebChannel to forward to JavaScript."""
 
     statusChanged = Signal(str)  # JSON string
+    applicationSnapshotChanged = Signal(str)  # versioned facade envelope
+    _applicationSnapshotReady = Signal(object)  # marshal callbacks to GUI thread
+    trayStatusChanged = Signal(str)  # semantic status updates independent of Web UI
+    hostKeyCaptureEvent = Signal(str)  # normalized Logical Key Tokens only
 
-    def __init__(self, daemon: ControllerDaemon) -> None:
+    def __init__(
+        self,
+        daemon: ControllerDaemon,
+        application_core: ApplicationCore | None = None,
+        host_key_capture: "QtHostKeyCapture | None" = None,
+    ) -> None:
         super().__init__()
-        self._d = daemon
+        core = (
+            application_core
+            if application_core is not None
+            else daemon.application_core
+        )
+        self._facade = ApplicationFacade(core)
         self._window = None  # set by main() so JS can drive the frameless window
+        self._presentation_visible = True
+        self._pending_presentation_snapshot: ApplicationSnapshot | None = None
+        self._last_emitted_application_revision = -1
+        self._host_key_capture = host_key_capture
+        if self._host_key_capture is not None:
+            self._host_key_capture.captureEvent.connect(
+                self.hostKeyCaptureEvent.emit
+            )
         self._window_drag_origin_global = None
         self._window_drag_origin_pos = None
         self._window_drag_timer = QTimer(self)
         self._window_drag_timer.setInterval(16)
         self._window_drag_timer.timeout.connect(self._tick_window_drag)
-        daemon.on_status.append(self._on_status)
+        self._health_display_acks: dict[str, tuple[object, ...]] = {}
+        self._battery_host_acks: dict[str, int] = {}
+        self._battery_display_acks: dict[str, int] = {}
+        self._applicationSnapshotReady.connect(self._on_snapshot)
+        self._facade.subscribe(self._queue_snapshot)
 
-    @staticmethod
-    def _device_dict(device, *, catalog: bool = False) -> dict:
-        payload = {
-            "id": device.id,
-            "physical_id": device.canonical_physical_id,
-            "name": device.display_name,
-            "layout_id": device.layout_id,
-            "battery": device.battery,
-            "charging": device.charging,
-            "controls": list(device.controls),
-        }
-        if catalog:
-            payload.update({
-                "adapter": device.adapter_name,
-                "capabilities": list(device.capabilities),
-            })
-        return payload
+    def _queue_snapshot(self, snapshot: ApplicationSnapshot) -> None:
+        """Marshal Core callbacks onto this QObject's GUI thread."""
 
-    @classmethod
-    def _status_dict(cls, status: DaemonStatus) -> dict:
-        devices = [
-            cls._device_dict(device)
-            for device in (getattr(status, "devices", ()) or ())
-        ]
-        available_devices = [
-            cls._device_dict(device, catalog=True)
-            for device in (getattr(status, "available_devices", ()) or ())
-        ]
-        return {
-            "connected": status.connected,
-            "device": status.device_name,
-            "battery": status.battery,
-            "charging": status.charging,
-            "profile": status.manual_profile or status.profile,
-            "running": status.running,
-            "error": status.error,
-            "controls": list(status.controls),
-            "layout_id": status.layout_id,
-            "devices": devices,
-            "available_devices": available_devices,
-            "desktop_platform": getattr(status, "desktop_platform", ""),
-            "desktop_capabilities": list(
-                getattr(status, "desktop_capabilities", ()) or ()
-            ),
-            "permissions": [
-                {
-                    "id": perm.id,
-                    "label": perm.label,
-                    "granted": perm.granted,
-                    "required": perm.required,
-                    "detail": perm.detail,
-                }
-                for perm in (getattr(status, "permissions", ()) or ())
-            ],
-        }
+        self._applicationSnapshotReady.emit(snapshot)
 
-    def _current_controls(self) -> tuple[str, ...]:
-        controls = tuple(getattr(self._d.status, "controls", ()) or ())
-        return controls or tuple(JOYCON_L_BUTTONS)
+    def _on_snapshot(self, snapshot: ApplicationSnapshot) -> None:
+        envelope = self._facade.envelope_for(snapshot)
+        if snapshot.revision <= self._last_emitted_application_revision:
+            return
+        if not self._presentation_visible:
+            pending = self._pending_presentation_snapshot
+            if pending is not None and snapshot.revision <= pending.revision:
+                return
+            self._pending_presentation_snapshot = snapshot
+            self.trayStatusChanged.emit(
+                json.dumps(envelope["snapshot"]["status"])
+            )
+            return
+        self._last_emitted_application_revision = snapshot.revision
+        self.trayStatusChanged.emit(json.dumps(envelope["snapshot"]["status"]))
+        self._emit_presentation(snapshot, envelope=envelope)
 
-    def _current_stick_mode(self) -> str:
-        layout_id = getattr(self._d.status, "layout_id", "")
-        if layout_id == "joycon-r":
-            return self._d.binder.cfg.mouse.right_stick
-        return self._d.binder.cfg.mouse.left_stick
+    def _emit_presentation(
+        self,
+        snapshot: ApplicationSnapshot,
+        *,
+        envelope: dict | None = None,
+    ) -> None:
+        if envelope is None:
+            envelope = self._facade.envelope_for(snapshot)
+        application_at = time.perf_counter()
+        for device in envelope["snapshot"]["status"].get("devices", []):
+            if device.get("layout_id") != "iine-mini":
+                continue
+            try:
+                device_id = str(device["id"])
+                battery = int(device.get("battery", -1))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if self._battery_host_acks.get(device_id) == battery:
+                continue
+            self._battery_host_acks[device_id] = battery
+            if battery >= 0:
+                logging.getLogger("joytype.gui").info(
+                    "IINE battery Application/Host source=%s battery=%d "
+                    "application_at=%.6f host_emit_at=%.6f",
+                    device_id,
+                    battery,
+                    application_at,
+                    time.perf_counter(),
+                )
+        self.statusChanged.emit(json.dumps(envelope["snapshot"]["status"]))
+        self.applicationSnapshotChanged.emit(json.dumps(envelope))
 
-    def _on_status(self, status: DaemonStatus) -> None:
-        self.statusChanged.emit(json.dumps(self._status_dict(status)))
+    @Slot(bool)
+    def setPresentationVisible(self, visible: bool) -> None:
+        """Suspend WebChannel notifications while retaining the latest snapshot."""
+
+        visible = bool(visible)
+        if visible == self._presentation_visible:
+            return
+        self._presentation_visible = visible
+        if not visible or self._pending_presentation_snapshot is None:
+            return
+        snapshot = self._pending_presentation_snapshot
+        self._pending_presentation_snapshot = None
+        if snapshot.revision <= self._last_emitted_application_revision:
+            return
+        self._last_emitted_application_revision = snapshot.revision
+        self._emit_presentation(snapshot)
+
+    @Slot(str)
+    def acknowledgeHealthDisplay(self, payload_json: str) -> None:
+        """Log the monotonic instant at which Web UI applied Source health."""
+
+        try:
+            payload = json.loads(payload_json)
+            sources = payload.get("sources", [])
+        except (AttributeError, TypeError, ValueError):
+            return
+        if not isinstance(sources, list):
+            return
+        presentation_revision = payload.get("presentation_revision")
+        try:
+            presentation_revision = int(presentation_revision)
+        except (TypeError, ValueError):
+            presentation_revision = None
+        ui_at = time.perf_counter()
+        health_log = logging.getLogger("joytype.gui")
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            try:
+                source_id = str(source["id"])
+                generation = int(source["generation"])
+                health = str(source["health"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            backend_at = source.get("health_changed_at")
+            if backend_at is not None:
+                try:
+                    backend_at = float(backend_at)
+                except (TypeError, ValueError):
+                    continue
+            key = (
+                ("presentation", presentation_revision, generation, health)
+                if presentation_revision is not None
+                else ("legacy", generation, health, backend_at)
+            )
+            if self._health_display_acks.get(source_id) == key:
+                continue
+            self._health_display_acks[source_id] = key
+            health_log.info(
+                "Runtime Source health UI source=%s generation=%d health=%s "
+                "presentation_revision=%s backend_at=%s ui_at=%.6f",
+                source_id,
+                generation,
+                health,
+                presentation_revision if presentation_revision is not None else "legacy",
+                f"{backend_at:.6f}" if backend_at is not None else "none",
+                ui_at,
+            )
+        devices = payload.get("devices", [])
+        if not isinstance(devices, list):
+            return
+        for device in devices:
+            if not isinstance(device, dict):
+                continue
+            if device.get("layout_id") != "iine-mini":
+                continue
+            try:
+                device_id = str(device["id"])
+                battery = int(device.get("battery", -1))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if battery < 0:
+                self._battery_display_acks[device_id] = battery
+                continue
+            if self._battery_display_acks.get(device_id) == battery:
+                continue
+            self._battery_display_acks[device_id] = battery
+            health_log.info(
+                "IINE battery Web UI source=%s battery=%d ui_at=%.6f",
+                device_id,
+                battery,
+                ui_at,
+            )
 
     @Slot(result=str)
     def getStatus(self) -> str:
         """Current status, so JS can PULL it on connect (avoids the race where
         the daemon's first push fires before the web channel is ready)."""
-        refresh = getattr(self._d, "refresh_status", None)
-        status = refresh() if callable(refresh) else self._d.status
-        return json.dumps(self._status_dict(status))
+        result = self._facade.execute({
+            "contract_version": APPLICATION_FACADE_VERSION,
+            "type": "application.refresh-status",
+        })
+        return json.dumps(result["snapshot"]["status"])
 
     @Slot(result=str)
     def getAppVersion(self) -> str:
@@ -279,183 +379,33 @@ class Bridge(QObject):
         return __version__
 
     @Slot(result=str)
-    def getProfiles(self) -> str:
-        return json.dumps(list(self._d.binder.cfg.profiles.keys()))
+    def getApplicationSnapshot(self) -> str:
+        """Return one versioned coherent ApplicationFacade snapshot."""
+
+        return json.dumps(self._facade.snapshot())
 
     @Slot(str, result=str)
-    def getBindings(self, profile: str) -> str:
-        """Effective bindings for the current device, inheriting from its base."""
-        b = self._d.binder
-        default = b._compiled.get(b._default_name)        # noqa: SLF001
-        comp = b._compiled.get(profile, default)          # noqa: SLF001
-        prof_cfg = b.cfg.profiles.get(profile)
-        base_name = prof_cfg.base if prof_cfg is not None else None
-        base = b._compiled.get(base_name) if base_name else default  # noqa: SLF001
-        out = {}
-        controls = self._current_controls()
-        for name in controls:
-            try:
-                btn = Button[name]
-            except KeyError:
-                continue
-            act = comp.bindings.get(btn)
-            if act is None and base is not None and comp is not base:
-                act = base.bindings.get(btn)
-            out[name] = _action_label(act)
-        out["STICK"] = "MOUSE" if self._current_stick_mode() == "move" else "—"
-        for stick_click in (Button.L3, Button.R3):
-            if stick_click.value in controls and stick_click in b.cfg.mouse.click_buttons:
-                out[stick_click.value] = "MOUSE L"
-        return json.dumps(out)
+    def executeApplicationCommand(self, command_json: str) -> str:
+        """Translate one JSON command into the typed ApplicationFacade seam."""
 
-    @Slot(str)
-    def setProfile(self, name: str) -> None:
-        self._d.set_profile(name)
-
-    # --- profile / binding editing (writes the runtime config, reloads the daemon) ---
-    @Slot(str, result=str)
-    def getProfileDetail(self, profile: str) -> str:
-        """Raw bindings + match rule for a profile, so the editor can pre-fill.
-        Returns the profile's OWN bindings (overrides); inheritance from default
-        is resolved on the JS side by also fetching the default profile."""
-        prof = self._d.binder.cfg.profiles.get(profile)
-        if prof is None:
-            return json.dumps({"error": f"unknown profile {profile}"})
-        match = None
-        if prof.match is not None:
-            m = prof.match
-            match = {
-                "process": list(m.process),
-                "process_icase": m.process_icase,
-                "title_regex": m.title_regex.pattern if m.title_regex else "",
+        try:
+            payload = json.loads(command_json)
+            if not isinstance(payload, dict):
+                raise ValueError("ApplicationFacade command must be an object")
+        except Exception as exc:
+            result = {
+                **self._facade.snapshot(),
+                "ok": False,
+                "error": {"kind": "validation", "message": str(exc)},
             }
-        bindings = {btn.name: raw for btn, raw in prof.bindings.items()}
-        display_name = prof.display_name or prof.name
-        is_base = prof.base is None
-        return json.dumps({
-            "name": profile,
-            "displayName": display_name,
-            "base": prof.base,
-            "isBase": is_base,
-            "isOverride": not is_base,
-            "isDefault": profile == self._d.binder._default_name,  # noqa: SLF001
-            "match": match,
-            "bindings": bindings,
-        })
-
-    def _write(self, fn, *args) -> str:
-        """Run a config_writer mutation, hot-reload the daemon, report result."""
-        try:
-            fn(self._d.config_path, *args)
-        except Exception as exc:  # validation / IO error: config left intact
-            return json.dumps({"ok": False, "error": str(exc)})
-        applied = self._d.reload_config(max_block_s=0.2)
-        return json.dumps({"ok": True, "reload": "applied" if applied else "deferred"})
-
-    @Slot(str, str, str, result=str)
-    def setBinding(self, profile: str, button: str, action_json: str) -> str:
-        try:
-            action = json.loads(action_json)
-        except Exception as exc:
-            return json.dumps({"ok": False, "error": f"bad action: {exc}"})
-        return self._write(config_writer.set_binding, profile, button, action)
-
-    @Slot(str, str, result=str)
-    def clearBinding(self, profile: str, button: str) -> str:
-        return self._write(config_writer.clear_binding, profile, button)
-
-    @Slot(str, str, result=str)
-    def setMatch(self, profile: str, match_json: str) -> str:
-        try:
-            match = json.loads(match_json)
-        except Exception as exc:
-            return json.dumps({"ok": False, "error": f"bad match: {exc}"})
-        return self._write(config_writer.set_match, profile, match)
-
-    @Slot(str, str, result=str)
-    def createProfile(self, name: str, match_json: str) -> str:
-        try:
-            match = json.loads(match_json)
-        except Exception as exc:
-            return json.dumps({"ok": False, "error": f"bad match: {exc}"})
-        return self._write(config_writer.create_profile, name, match)
-
-    @Slot(str, result=str)
-    def createBaseProfile(self, name: str) -> str:
-        return self._write(config_writer.create_base_profile, name)
-
-    @Slot(str, str, str, result=str)
-    def createOverride(self, base: str, name: str, match_json: str) -> str:
-        try:
-            match = json.loads(match_json)
-        except Exception as exc:
-            return json.dumps({"ok": False, "error": f"bad match: {exc}"})
-        return self._write(config_writer.create_override, base, name, match)
-
-    @Slot(str, str, result=str)
-    def setProfileDisplayName(self, profile: str, display_name: str) -> str:
-        return self._write(config_writer.set_profile_display_name, profile, display_name)
-
-    @Slot(str, result=str)
-    def deleteProfile(self, name: str) -> str:
-        return self._write(config_writer.delete_profile, name)
-
-    @Slot(result=str)
-    def getVoiceConfig(self) -> str:
-        """The two dictation-IME hotkeys, as editable key-name tokens."""
-        v = self._d.binder.cfg.voice
-        return json.dumps({
-            "hold": list(v.hold_hotkey.tokens),
-            "toggle": list(v.toggle_hotkey.tokens),
-        })
-
-    @Slot(str, str, result=str)
-    def setVoiceHotkey(self, mode: str, keys_json: str) -> str:
-        try:
-            keys = json.loads(keys_json)
-        except Exception as exc:
-            return json.dumps({"ok": False, "error": f"bad keys: {exc}"})
-        return self._write(config_writer.set_voice_hotkey, mode, keys)
-
-    @Slot(result=str)
-    def getHapticsConfig(self) -> str:
-        h = self._d.binder.cfg.haptics
-        return json.dumps({
-            "click": [button.value for button in h.click],
-            "strength": h.strength,
-        })
-
-    @Slot(str, result=str)
-    def setHapticsConfig(self, config_json: str) -> str:
-        try:
-            haptics = json.loads(config_json)
-            if not isinstance(haptics, dict):
-                raise ValueError("must be an object")
-            click = haptics.get("click", [])
-            strength = haptics.get("strength", "medium")
-        except Exception as exc:
-            return json.dumps({"ok": False, "error": f"bad haptics: {exc}"})
-        return self._write(config_writer.set_haptics, click, strength)
-
-    @Slot(result=str)
-    def getMouseConfig(self) -> str:
-        m = self._d.binder.cfg.mouse
-        return json.dumps({
-            "left_stick": m.left_stick,
-            "right_stick": m.right_stick,
-            "speed": m.speed,
-            "scroll_speed": m.scroll_speed,
-            "acceleration": m.acceleration,
-        })
+        else:
+            result = self._facade.execute(payload)
+        return json.dumps(result)
 
     @Slot(result=str)
     def getStickState(self) -> str:
         """Latest shaped stick deflection for the GUI live pointer preview."""
-        return json.dumps(self._d.binder.stick_snapshot())
-
-    @Slot(float, result=str)
-    def setMouseAcceleration(self, value: float) -> str:
-        return self._write(config_writer.set_mouse_acceleration, value)
+        return json.dumps(self._facade.telemetry())
 
     @staticmethod
     def _process_stem_from_picker_path(path: str) -> str:
@@ -532,13 +482,264 @@ class Bridge(QObject):
         self._window_drag_origin_global = None
         self._window_drag_origin_pos = None
 
-    @Slot()
-    def start(self) -> None:
-        self._d.start()
+    @Slot(result=str)
+    def startHostKeyCapture(self) -> str:
+        if self._host_key_capture is None:
+            return json.dumps({
+                "ok": False,
+                "active": False,
+                "message": "Key capture is unavailable in this Host.",
+            })
+        return self._host_key_capture.start().to_json()
 
-    @Slot()
-    def stop(self) -> None:
-        self._d.stop()
+    @Slot(result=str)
+    def cancelHostKeyCapture(self) -> str:
+        if self._host_key_capture is None:
+            return json.dumps({
+                "kind": "cancelled",
+                "tokens": [],
+                "reason": "unavailable",
+                "message": "Key capture is unavailable in this Host.",
+            })
+        update = self._host_key_capture.cancel()
+        if update is None:
+            return json.dumps({
+                "kind": "cancelled",
+                "tokens": [],
+                "reason": "inactive",
+                "message": "",
+            })
+        return update.to_json()
+
+
+_QT_KEY_HINTS = {
+    int(Qt.Key.Key_Control): "ctrl",
+    int(Qt.Key.Key_Shift): "shift",
+    int(Qt.Key.Key_Alt): "alt",
+    int(Qt.Key.Key_AltGr): "ralt",
+    int(Qt.Key.Key_Meta): "meta",
+    int(Qt.Key.Key_Escape): "esc",
+    int(Qt.Key.Key_Return): "enter",
+    int(Qt.Key.Key_Enter): "enter",
+    int(Qt.Key.Key_Tab): "tab",
+    int(Qt.Key.Key_Space): "space",
+    int(Qt.Key.Key_Backspace): "backspace",
+    int(Qt.Key.Key_Delete): "delete",
+    int(Qt.Key.Key_Insert): "insert",
+    int(Qt.Key.Key_Up): "up",
+    int(Qt.Key.Key_Down): "down",
+    int(Qt.Key.Key_Left): "left",
+    int(Qt.Key.Key_Right): "right",
+    int(Qt.Key.Key_Home): "home",
+    int(Qt.Key.Key_End): "end",
+    int(Qt.Key.Key_PageUp): "pageup",
+    int(Qt.Key.Key_PageDown): "pagedown",
+}
+for _function_number in range(1, 13):
+    _QT_KEY_HINTS[int(getattr(Qt.Key, f"Key_F{_function_number}"))] = (
+        f"f{_function_number}"
+    )
+
+
+class QtHostKeyCapture(QObject):
+    """Shallow Qt adapter over the platform-neutral HostKeyCapture Module."""
+
+    captureEvent = Signal(str)
+
+    def __init__(
+        self,
+        application,
+        *,
+        adapter: HostKeyCaptureAdapter,
+        native_capture=None,
+    ) -> None:
+        super().__init__(application)
+        self._capture = HostKeyCapture(adapter)
+        self._native_capture = native_capture
+        self._event_source = None
+        self._event_filter_sources = ()
+        if application is not None and hasattr(application, "aboutToQuit"):
+            application.aboutToQuit.connect(self.close)
+
+    @property
+    def active(self) -> bool:
+        return self._capture.active
+
+    def set_event_source(self, event_source) -> None:
+        if event_source is self._event_source:
+            return
+        self._stop_event_filter()
+        self._event_source = event_source
+        if self._capture.active:
+            self._start_event_filter()
+
+    def start(self):
+        status = self._capture.start()
+        self._start_event_filter()
+        if self._native_capture is None:
+            return status
+        try:
+            self._native_capture.start(self._consume_native_event)
+        except (OSError, RuntimeError) as exc:
+            self._capture.cancel()
+            self._stop_event_filter()
+            self._stop_native_capture()
+            logging.getLogger("joytype.gui.key_capture").exception(
+                "native key capture unavailable"
+            )
+            return replace(
+                status,
+                active=False,
+                ok=False,
+                message=f"Native key capture is unavailable: {exc}",
+            )
+        logging.getLogger("joytype.gui.key_capture").info(
+            "native key capture started platform=%s",
+            self._capture.platform,
+        )
+        return status
+
+    def cancel(self):
+        update = self._capture.cancel()
+        self._finish(update)
+        return update
+
+    def focus_lost(self):
+        update = self._capture.focus_lost()
+        self._finish(update)
+        return update
+
+    def close(self) -> None:
+        self._capture.cancel()
+        self._stop_event_filter()
+        self._stop_native_capture()
+
+    def eventFilter(self, watched, event) -> bool:
+        if not self._capture.active:
+            return False
+        event_type = event.type()
+        if event_type in (
+            QEvent.Type.ApplicationDeactivate,
+            QEvent.Type.WindowDeactivate,
+        ):
+            self.focus_lost()
+            return False
+        if self._native_capture is not None and self._native_capture.active:
+            # The Windows low-level capture owns physical keys while REC is
+            # active. It suppresses them before the shell and avoids a second
+            # Qt translation of the same transition.
+            return False
+        if event_type == QEvent.Type.ShortcutOverride:
+            event.accept()
+            return True
+        if event_type not in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            return False
+
+        native_key = int(event.nativeVirtualKey())
+        update = self._capture.handle(NativeKeyEvent(
+            native_key=native_key,
+            logical_hint=self._logical_hint(event),
+            pressed=event_type == QEvent.Type.KeyPress,
+            auto_repeat=bool(event.isAutoRepeat()),
+            native_scan_code=int(event.nativeScanCode()),
+            native_modifiers=int(event.nativeModifiers()),
+        ))
+        logging.getLogger("joytype.gui.key_capture").info(
+            "key event platform=%s qt=%s native_vk=%s native_scan=%s "
+            "native_modifiers=%s pressed=%s update=%s",
+            self._capture.platform,
+            int(event.key()),
+            native_key,
+            int(event.nativeScanCode()),
+            int(event.nativeModifiers()),
+            event_type == QEvent.Type.KeyPress,
+            None if update is None else update.kind,
+        )
+        event.accept()
+        self._finish(update)
+        return True
+
+    def _consume_native_event(self, event: NativeKeyEvent) -> bool:
+        if not self._capture.active:
+            return False
+        update = self._capture.handle(event)
+        logging.getLogger("joytype.gui.key_capture").info(
+            "native key event platform=%s native_vk=%s native_scan=%s "
+            "native_modifiers=%s pressed=%s update=%s",
+            self._capture.platform,
+            event.native_key,
+            event.native_scan_code,
+            event.native_modifiers,
+            event.pressed,
+            None if update is None else update.kind,
+        )
+        self._finish(update)
+        return True
+
+    @staticmethod
+    def _logical_hint(event) -> str | None:
+        hint = _QT_KEY_HINTS.get(int(event.key()))
+        if hint is not None:
+            return hint
+        text = event.text()
+        if len(text) == 1 and text.isprintable():
+            return text.lower()
+        return None
+
+    def _emit(self, update) -> None:
+        if update is not None:
+            self.captureEvent.emit(update.to_json())
+
+    def _finish(self, update) -> None:
+        if update is not None and not self._capture.active:
+            self._stop_event_filter()
+            self._stop_native_capture()
+        self._emit(update)
+
+    def _start_event_filter(self) -> None:
+        if self._event_source is None or self._event_filter_sources:
+            return
+
+        sources = [self._event_source]
+        focus_proxy_getter = getattr(self._event_source, "focusProxy", None)
+        if callable(focus_proxy_getter):
+            focus_proxy = focus_proxy_getter()
+            if focus_proxy is not None and focus_proxy is not self._event_source:
+                sources.append(focus_proxy)
+
+        for source in sources:
+            source.installEventFilter(self)
+        # Keep the PySide wrappers alive for exactly the REC lifetime. The
+        # QWebEngine focus proxy, rather than the outer view, owns physical key
+        # events on macOS.
+        self._event_filter_sources = tuple(sources)
+
+    def _stop_event_filter(self) -> None:
+        sources = self._event_filter_sources
+        if not sources:
+            return
+        self._event_filter_sources = ()
+        for source in sources:
+            try:
+                source.removeEventFilter(self)
+            except RuntimeError:
+                pass
+
+    def _stop_native_capture(self) -> None:
+        if self._native_capture is not None:
+            was_active = self._native_capture.active
+            try:
+                self._native_capture.stop()
+            except OSError:
+                logging.getLogger("joytype.gui.key_capture").exception(
+                    "native key capture cleanup failed"
+                )
+            else:
+                if was_active:
+                    logging.getLogger("joytype.gui.key_capture").info(
+                        "native key capture stopped platform=%s",
+                        self._capture.platform,
+                    )
 
 
 class InputPlatformWindow(QWebEngineView):
@@ -774,7 +975,11 @@ def main() -> int:
     if sdl_pump_backend is not None:
         sdl_pump_timer.start()
     macos_controller_timer = QTimer(app)
-    macos_controller_timer.setInterval(250)
+    macos_controller_timer.setInterval(
+        getattr(controller_module, "OWNER_PUMP_INTERVAL_MS", 16)
+        if macos_controller_backend is not None
+        else 250
+    )
 
     def pump_macos_controllers() -> None:
         if macos_controller_backend is None:
@@ -787,7 +992,22 @@ def main() -> int:
     macos_controller_timer.timeout.connect(pump_macos_controllers)
     if macos_controller_backend is not None:
         macos_controller_timer.start()
-    bridge = Bridge(daemon)
+    native_key_capture = None
+    if sys.platform == "win32":
+        from joytype.windows_key_capture import WindowsNativeKeyCapture
+
+        native_key_capture = WindowsNativeKeyCapture(
+            is_application_active=lambda: (
+                app.applicationState()
+                == Qt.ApplicationState.ApplicationActive
+            ),
+        )
+    host_key_capture = QtHostKeyCapture(
+        app,
+        adapter=create_host_key_capture_adapter(),
+        native_capture=native_key_capture,
+    )
+    bridge = Bridge(daemon, host_key_capture=host_key_capture)
     daemon.on_log.append(
         lambda level, message: log.log(
             getattr(logging, str(level).upper(), logging.INFO),
@@ -805,8 +1025,8 @@ def main() -> int:
     log.info("JoyType %s starting from %s", __version__, sys.executable)
     log.info("config path: %s", CONFIG)
     log.info("webui path: %s exists=%s", WEBUI, WEBUI.exists())
-    log.info("desktop platform: %s", daemon.desktop.platform_id)
-    permissions = daemon.desktop.permission_status()
+    log.info("desktop platform: %s", daemon.desktop_effects.platform_id)
+    permissions = daemon.desktop_effects.permission_status()
     for perm in permissions:
         log.info(
             "permission %s granted=%s required=%s detail=%s",
@@ -858,6 +1078,7 @@ def main() -> int:
     )
 
     view = InputPlatformWindow(close_lifecycle)
+    host_key_capture.set_event_source(view)
     view.setPage(LoggingWebEnginePage(view))
     view.setWindowTitle("JoyType")
     if ICON.exists():
@@ -895,6 +1116,8 @@ def main() -> int:
                 pass
             return
 
+        host_key_capture.focus_lost()
+
         def freeze_after_js(_result=None) -> None:
             if webui_visible:
                 return
@@ -913,6 +1136,7 @@ def main() -> int:
         except RuntimeError:
             freeze_after_js()
 
+    view.visibilityChanged.connect(bridge.setPresentationVisible)
     view.visibilityChanged.connect(sync_webui_visibility)
     view.loadStarted.connect(lambda: log.info("webui load started: %s", WEBUI))
     view.loadFinished.connect(
@@ -924,9 +1148,7 @@ def main() -> int:
         QTimer.singleShot(0, lambda: _apply_macos_rounded_window(view, log))
 
     def show_and_raise() -> None:
-        view.showNormal() if view.isMinimized() else view.show()
-        view.raise_()
-        view.activateWindow()
+        restore_tray_window(view)
 
     shutdown_started = False
 
@@ -987,7 +1209,7 @@ def main() -> int:
     app.aboutToQuit.connect(on_about_to_quit)
 
     tray_presenter = TrayPresenter(tray, act_start, act_stop)
-    bridge.statusChanged.connect(tray_presenter.apply_status_json)
+    bridge.trayStatusChanged.connect(tray_presenter.apply_status_json)
     tray_presenter.apply_status_json(bridge.getStatus())
 
     daemon.start()

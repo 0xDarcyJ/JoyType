@@ -16,103 +16,29 @@
   }
   preventAppZoom();
 
-  // ids match the daemon's button names; `num` is the display badge, `view` the
-  // home view, `fixed` = not key-rebindable (stick is mouse-driven).
+  const DEVICE_DEFINITION_CONTRACT = window.JOYTYPE_DEVICE_DEFINITION_CONTRACT;
+  if(!DEVICE_DEFINITION_CONTRACT || !Array.isArray(DEVICE_DEFINITION_CONTRACT.definitions)){
+    throw new Error('JoyType Device Definition contract is unavailable');
+  }
+  const DEVICE_DEFINITIONS_BY_FAMILY = Object.fromEntries(
+    DEVICE_DEFINITION_CONTRACT.definitions.map(definition=>[definition.family.family_id,definition])
+  );
+  const joyConLDefinition = DEVICE_DEFINITIONS_BY_FAMILY['nintendo.joycon.left'];
+  const joyConRDefinition = DEVICE_DEFINITIONS_BY_FAMILY['nintendo.joycon.right'];
+  const iineMiniDefinition = DEVICE_DEFINITIONS_BY_FAMILY['iine.gamebrick.mini'];
+  if(!joyConLDefinition || !joyConRDefinition || !iineMiniDefinition){
+    throw new Error('Required Device Definition is unavailable');
+  }
+  const DEFAULT_DEVICE_LAYOUT_ID = joyConLDefinition.family.layout_id;
+  // `num` is the display badge, `view` the home view, `fixed` means the
+  // presentation target is not key-rebindable (the stick is mouse-driven).
   const DEVICE_LAYOUTS = {
-    'joycon-l': {
-      title:['JOY-CON','L'].join(' '),
-      defaultButton:'LEFT_SL',
-      images:{ '3d':'img/model_3d.webp?v=joycon-detail-4', top:'img/model_top.webp?v=joycon-r-2' },
-      buttons:{
-        STICK:   {num:'01', name:'STICK',   group:'FACE · STICK',   view:'3d', fixed:true},
-        MINUS:   {num:'02', name:'MINUS',   group:'FACE · MINUS',   view:'3d'},
-        UP:      {num:'03', name:'UP',      group:'FACE · D-PAD',   view:'3d'},
-        DOWN:    {num:'04', name:'DOWN',    group:'FACE · D-PAD',   view:'3d'},
-        LEFT:    {num:'05', name:'LEFT',    group:'FACE · D-PAD',   view:'3d'},
-        RIGHT:   {num:'06', name:'RIGHT',   group:'FACE · D-PAD',   view:'3d'},
-        CAPTURE: {num:'07', name:'CAPTURE', group:'FACE · CAPTURE', view:'3d'},
-        LEFT_SL: {num:'08', name:'SL',      group:'RAIL · SL',      view:'3d'},
-        LEFT_SR: {num:'09', name:'SR',      group:'RAIL · SR',      view:'3d'},
-        L:       {num:'10', name:'L',       group:'TOP · L',        view:'top'},
-        ZL:      {num:'11', name:'ZL',      group:'TOP · ZL',       view:'top'},
-      },
-      hotspots:{
-        '3d':{ STICK:[35,30], MINUS:[56,15], UP:[40,49], DOWN:[40,63], LEFT:[32,57], RIGHT:[48,57], CAPTURE:[48,74], LEFT_SL:[86,31], LEFT_SR:[86,61] },
-        top:{ L:[69,57], ZL:[30,20] },
-      },
-    },
-    'joycon-r': {
-      title:['JOY-CON','R'].join(' '),
-      defaultButton:'PLUS',
-      images:{ '3d':'img/model_3d_r.webp?v=joycon-detail-4', top:'img/model_top_r.webp?v=joycon-r-2' },
-      buttons:{
-        STICK:   {num:'01', name:'STICK', group:'FACE · STICK',   view:'3d', fixed:true},
-        PLUS:    {num:'02', name:'PLUS',  group:'FACE · PLUS',    view:'3d'},
-        X:       {num:'03', name:'X',     group:'FACE · BUTTONS', view:'3d'},
-        B:       {num:'04', name:'B',     group:'FACE · BUTTONS', view:'3d'},
-        Y:       {num:'05', name:'Y',     group:'FACE · BUTTONS', view:'3d'},
-        A:       {num:'06', name:'A',     group:'FACE · BUTTONS', view:'3d'},
-        HOME:    {num:'07', name:'HOME',  group:'FACE · HOME',    view:'3d'},
-        RIGHT_SL:{num:'08', name:'SL',    group:'RAIL · SL',      view:'3d'},
-        RIGHT_SR:{num:'09', name:'SR',    group:'RAIL · SR',      view:'3d'},
-        R:       {num:'10', name:'R',     group:'TOP · R',        view:'top'},
-        ZR:      {num:'11', name:'ZR',    group:'TOP · ZR',       view:'top'},
-      },
-      hotspots:{
-        '3d':{ STICK:[50,58], PLUS:[40,15], X:[65,26], B:[64,42], Y:[46,34], A:[81,34], HOME:[42,79], RIGHT_SL:[15,30], RIGHT_SR:[15,66] },
-        top:{ R:[50,52], ZR:[50,18] },
-      },
-    },
-    'iine-mini': {
-      title:'IINE MINI',
-      defaultButton:'A',
-      images:{ '3d':'img/model_iine_mini.webp?v=imagegen-1' },
-      viewLabels:{ '3d':'Front view' },
-      buttons:{
-        A:     {num:'01', name:'A', group:'FACE · BUTTON', view:'3d'},
-        B:     {num:'02', name:'B', group:'FACE · BUTTON', view:'3d'},
-        UP:    {num:'03', name:'UP', group:'FACE · D-PAD', view:'3d'},
-        DOWN:  {num:'04', name:'DOWN', group:'FACE · D-PAD', view:'3d'},
-        LEFT:  {num:'05', name:'LEFT', group:'FACE · D-PAD', view:'3d'},
-        RIGHT: {num:'06', name:'RIGHT', group:'FACE · D-PAD', view:'3d'},
-      },
-      hotspots:{
-        '3d':{ A:[73,32], B:[73,67], UP:[34,30], DOWN:[34,70], LEFT:[21,50], RIGHT:[50,50] },
-      },
-    },
-    'gamepad': {
-      title:'FULL GAMEPAD',
-      defaultButton:'A',
-      stickSide:'left',
-      images:{ '3d':'img/model_gamepad.svg?v=1' },
-      buttons:{
-        STICK: {num:'01', name:'STICKS', group:'POINTER · DUAL STICK', view:'3d', fixed:true},
-        MINUS: {num:'02', name:'MINUS', group:'CENTER · SELECT', view:'3d'},
-        PLUS:  {num:'03', name:'PLUS', group:'CENTER · START', view:'3d'},
-        HOME:  {num:'04', name:'HOME', group:'CENTER · SYSTEM', view:'3d'},
-        CAPTURE:{num:'05',name:'CAPTURE',group:'CENTER · CAPTURE',view:'3d'},
-        UP:    {num:'06', name:'UP', group:'FACE · D-PAD', view:'3d'},
-        DOWN:  {num:'07', name:'DOWN', group:'FACE · D-PAD', view:'3d'},
-        LEFT:  {num:'08', name:'LEFT', group:'FACE · D-PAD', view:'3d'},
-        RIGHT: {num:'09', name:'RIGHT', group:'FACE · D-PAD', view:'3d'},
-        X:     {num:'10', name:'X', group:'FACE · BUTTONS', view:'3d'},
-        B:     {num:'11', name:'B', group:'FACE · BUTTONS', view:'3d'},
-        Y:     {num:'12', name:'Y', group:'FACE · BUTTONS', view:'3d'},
-        A:     {num:'13', name:'A', group:'FACE · BUTTONS', view:'3d'},
-        L3:    {num:'14', name:'L3', group:'STICK · LEFT', view:'3d'},
-        R3:    {num:'15', name:'R3', group:'STICK · RIGHT', view:'3d'},
-        L:     {num:'16', name:'L', group:'TOP · SHOULDER', view:'3d'},
-        R:     {num:'17', name:'R', group:'TOP · SHOULDER', view:'3d'},
-        ZL:    {num:'18', name:'ZL', group:'TOP · TRIGGER', view:'3d'},
-        ZR:    {num:'19', name:'ZR', group:'TOP · TRIGGER', view:'3d'},
-      },
-      hotspots:{
-        '3d':{ STICK:[49,66], MINUS:[43,39], PLUS:[57,39], HOME:[50,46], CAPTURE:[38,45], UP:[28,48], DOWN:[28,64], LEFT:[22,56], RIGHT:[34,56], X:[73,43], B:[81,54], Y:[65,54], A:[73,65], L3:[35,58], R3:[58,68], L:[23,18], R:[77,18], ZL:[32,11], ZR:[68,11] },
-      },
-    },
+    [joyConLDefinition.family.layout_id]: joyConLDefinition.presentation,
+    [joyConRDefinition.family.layout_id]: joyConRDefinition.presentation,
+    [iineMiniDefinition.family.layout_id]: iineMiniDefinition.presentation,
   };
-  let currentLayoutId = 'joycon-l';
-  function layoutFor(id){ return DEVICE_LAYOUTS[id] || DEVICE_LAYOUTS['joycon-l']; }
+  let currentLayoutId = DEFAULT_DEVICE_LAYOUT_ID;
+  function layoutFor(id){ return DEVICE_LAYOUTS[id] || DEVICE_LAYOUTS[DEFAULT_DEVICE_LAYOUT_ID]; }
   function currentLayout(){ return layoutFor(currentLayoutId); }
   let buttonMap = currentLayout().buttons;
   let hotspotLayout = currentLayout().hotspots;
@@ -131,7 +57,7 @@
     }
   }
   function applyLayout(id){
-    const next = DEVICE_LAYOUTS[id] ? id : 'joycon-l';
+    const next = DEVICE_LAYOUTS[id] ? id : DEFAULT_DEVICE_LAYOUT_ID;
     if(currentLayoutId === next) return false;
     currentLayoutId = next;
     syncLayoutState();
@@ -176,17 +102,20 @@
 
   // ---- state ----
   let DETAILS = {};          // {profile: {isDefault, match, bindings(raw)}}
+  const APPLICATION_FACADE_VERSION = 2;
+  let APPLICATION_REVISION = 0;
+  let CONFIGURATION_REVISION = 0;
   let DEFAULT_KEY = 'default';
   let order = [];            // profile names, default first
   let collapsedBases = {};   // {baseName: true}
   let editTarget = 'default';
-  let selected = 'LEFT_SL';
+  let selected = defaultButtonForLayout();
   let selectedTrigger = 'press';
   let inspectorTab = 'action';
   let view = '3d', zoom = 1;
   let EDIT = {type:'keyboard', keys:[]};   // in-progress action for `selected`
   let recording = false;
-  let recCb = null, recLeftMods = false;  // capture target; left-side mods for voice/IME
+  let recCb = null, hostCaptureActive = false;
   let creating = false;      // false | 'profile' | 'override'
   let VOICE_HK = {hold:[], toggle:[]};  // dictation-IME hotkeys (global)
   let MOUSE_CFG = {};
@@ -213,7 +142,6 @@
   let APP_VISIBLE = true;
   let NO_DEVICE_WAIT_SKIPPED = false;
   const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
-  const SVG_NS = 'http://www.w3.org/2000/svg';
   function initialDesktopPlatform(){
     const params = new URLSearchParams(location.search);
     return params.get('platform') || (/Mac|iPhone|iPad/.test(navigator.platform) ? 'darwin' : '');
@@ -236,7 +164,7 @@
     breathScaleMax:1.08,
   };
   const NO_DEVICE_WAIT_FRAME_INTERVAL_MS = 1000 / 24;
-  let noDeviceWaitParticles = [], noDeviceWaitStartFrame = 0, noDeviceWaitTimer = 0;
+  let noDeviceWaitStartFrame = 0, noDeviceWaitTimer = 0;
   let noDeviceWaitStartedAt = 0, noDeviceWaitNextFrameAt = 0, noDeviceWaitRunning = false;
 
   function normalizeNoDeviceWaitProgress(progress){
@@ -260,20 +188,18 @@
       y: 50 + (scale * Math.sin(t) * Math.cos(t)) / denom,
     };
   }
-  function ensureNoDeviceWaitParticles(){
-    const root = $('#noDeviceWaitParticles');
-    if(!root) return [];
-    if(noDeviceWaitParticles.length === NO_DEVICE_WAIT.particleCount && root.childElementCount === NO_DEVICE_WAIT.particleCount){
-      return noDeviceWaitParticles;
+  function ensureNoDeviceWaitCanvas(){
+    const canvas = $('#noDeviceWaitCanvas');
+    if(!canvas) return null;
+    const width = 350, height = 234;
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const pixelWidth = Math.round(width * ratio), pixelHeight = Math.round(height * ratio);
+    if(canvas.width !== pixelWidth || canvas.height !== pixelHeight){
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
     }
-    root.innerHTML = '';
-    noDeviceWaitParticles = Array.from({length:NO_DEVICE_WAIT.particleCount}, () => {
-      const circle = document.createElementNS(SVG_NS, 'circle');
-      circle.setAttribute('class', 'no-device-particle');
-      root.appendChild(circle);
-      return circle;
-    });
-    return noDeviceWaitParticles;
+    const context = canvas.getContext('2d');
+    return context ? {context, width, height, ratio} : null;
   }
   function renderNoDeviceWait(now){
     noDeviceWaitStartFrame = 0;
@@ -286,17 +212,29 @@
     const progress = (time % NO_DEVICE_WAIT.durationMs) / NO_DEVICE_WAIT.durationMs;
     const detailScale = noDeviceWaitDetailScale(time);
     const breathScale = noDeviceWaitBreathScale(time);
-    const group = $('#noDeviceWaitGroup');
-    if(group) group.setAttribute('transform', `translate(50 50) scale(${breathScale}) translate(-50 -50)`);
-    ensureNoDeviceWaitParticles().forEach((node, index) => {
-      const tailOffset = index / Math.max(1, NO_DEVICE_WAIT.particleCount - 1);
-      const point = noDeviceWaitPoint(normalizeNoDeviceWaitProgress(progress - tailOffset * NO_DEVICE_WAIT.trailSpan), detailScale);
-      const fade = Math.pow(1 - tailOffset, 0.56);
-      node.setAttribute('cx', point.x.toFixed(2));
-      node.setAttribute('cy', point.y.toFixed(2));
-      node.setAttribute('r', (0.55 + fade * 2.55).toFixed(2));
-      node.setAttribute('opacity', (0.025 + fade * 0.88).toFixed(3));
-    });
+    const surface = ensureNoDeviceWaitCanvas();
+    if(surface){
+      const {context, width, height, ratio} = surface;
+      const scale = height / 100;
+      const offsetX = (width - height) / 2;
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      context.clearRect(0, 0, width, height);
+      context.save();
+      context.translate(offsetX + 50 * scale, 50 * scale);
+      context.scale(scale * breathScale, scale * breathScale);
+      context.translate(-50, -50);
+      context.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--orange').trim() || '#ff5738';
+      for(let index = 0; index < NO_DEVICE_WAIT.particleCount; index += 1){
+        const tailOffset = index / Math.max(1, NO_DEVICE_WAIT.particleCount - 1);
+        const point = noDeviceWaitPoint(normalizeNoDeviceWaitProgress(progress - tailOffset * NO_DEVICE_WAIT.trailSpan), detailScale);
+        const fade = Math.pow(1 - tailOffset, 0.56);
+        context.globalAlpha = 0.025 + fade * 0.88;
+        context.beginPath();
+        context.arc(point.x, point.y, 0.55 + fade * 2.55, 0, Math.PI * 2);
+        context.fill();
+      }
+      context.restore();
+    }
     const delay = Math.max(0, noDeviceWaitNextFrameAt - performance.now());
     noDeviceWaitTimer = setTimeout(()=>{
       noDeviceWaitTimer = 0;
@@ -318,7 +256,7 @@
     noDeviceWaitRunning = shouldRun;
     noDeviceWaitStartedAt = performance.now();
     noDeviceWaitNextFrameAt = 0;
-    ensureNoDeviceWaitParticles();
+    ensureNoDeviceWaitCanvas();
     if(!noDeviceWaitStartFrame) noDeviceWaitStartFrame = requestAnimationFrame(renderNoDeviceWait);
   }
 
@@ -611,6 +549,8 @@
         battery:Number.isFinite(Number(d.battery)) ? Number(d.battery) : -1,
         charging:!!d.charging,
         controls:Array.isArray(d.controls) ? d.controls.slice() : [],
+        lifecycle:String(d.lifecycle || ''),
+        health:String(d.health || ''),
       });
     });
     if(out.length) return out;
@@ -624,6 +564,8 @@
       battery:Number.isFinite(Number(s.battery)) ? Number(s.battery) : -1,
       charging:!!s.charging,
       controls:Array.isArray(s.controls) ? s.controls.slice() : [],
+      lifecycle:String(s.lifecycle || ''),
+      health:String(s.health || ''),
     }];
   }
   function normalizeAvailableDevices(s){
@@ -641,6 +583,8 @@
       charging:!!d.charging,
       controls:Array.isArray(d.controls) ? d.controls.slice() : [],
       capabilities:Array.isArray(d.capabilities) ? d.capabilities.slice() : [],
+      lifecycle:String(d.lifecycle || ''),
+      health:String(d.health || ''),
     }));
   }
   function setDevicePickerOpen(open){
@@ -663,8 +607,10 @@
         || (!!device.physical_id && active.physical_id===device.physical_id)
       );
       const connected=!!runtime;
-      if(!runtime || runtime.battery<0) return {...device,connected};
-      return {...device,battery:runtime.battery,charging:runtime.charging,connected};
+      const health=String((runtime && runtime.health) || device.health || '');
+      const lifecycle=String((runtime && runtime.lifecycle) || device.lifecycle || '');
+      if(!runtime || runtime.battery<0) return {...device,health,lifecycle,connected};
+      return {...device,battery:runtime.battery,charging:runtime.charging,health,lifecycle,connected};
     });
     return choices;
   }
@@ -717,7 +663,11 @@
       const isSelected=!!current && device.id===current.id;
       const adapter=(device.adapter||device.layout_id||'INPUT DEVICE').replace(/[-_]/g,' ').toUpperCase();
       const battery=device.battery>=0 ? deviceBatteryHtml(device.battery,device.charging) : '';
-      const connection=device.connected ? 'CONNECTED' : 'AVAILABLE';
+      const connection=device.health==='unresponsive'
+        ? 'UNRESPONSIVE · CONFIRMING'
+        : device.health==='offline'
+          ? 'OFFLINE'
+          : device.connected ? 'CONNECTED' : 'AVAILABLE';
       return `<button type="button" class="device-option${isSelected?' selected':''}${device.connected?' connected':''}" role="option" aria-selected="${isSelected?'true':'false'}" data-device-id="${esc(device.id)}"><span class="device-option-indicator" aria-hidden="true"></span><span class="device-option-copy"><span class="device-option-name">${esc(device.name)}</span><span class="device-option-meta">${esc(adapter)} · ${connection}</span></span>${battery}</button>`;
     }).join('');
   }
@@ -737,9 +687,40 @@
       renderView();
     }
     renderDevicePicker();
+    setDeviceStatus(currentDeviceStatusMode(true));
+  }
+  function chooseDeviceFromPointerEvent(e){
+    if(typeof e.button==='number' && e.button!==0) return false;
+    const option=e.target.closest('.device-option');
+    if(!option) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    chooseDevice(option.dataset.deviceId);
+    return true;
   }
   function hasConnectedDevice(){
     return CONNECTED_DEVICES.length > 0;
+  }
+  function currentDeviceHealth(){
+    const current=currentDeviceChoice();
+    return String((current && current.health) || '');
+  }
+  function currentDeviceStatusMode(running){
+    const current=currentDeviceChoice();
+    const health=currentDeviceHealth();
+    if(health==='unresponsive' || health==='offline') return health;
+    if(current && current.connected) return 'connected';
+    return running ? 'searching' : 'offline';
+  }
+  function acknowledgeSourceHealth(s,presentationRevision){
+    if(!window.bridge || typeof bridge.acknowledgeHealthDisplay!=='function') return;
+    const sources=Array.isArray(s.sources) ? s.sources : [];
+    const devices=Array.isArray(s.devices) ? s.devices : [];
+    bridge.acknowledgeHealthDisplay(JSON.stringify({
+      presentation_revision:presentationRevision,
+      sources,
+      devices,
+    }));
   }
   function currentDeviceSupportsHaptics(){
     const active=CONNECTED_DEVICES.find(d=>d.layout_id===currentLayoutId) || CONNECTED_DEVICES[0];
@@ -827,26 +808,68 @@
   }
   function setDeviceStatus(mode){
     const status=$('#deviceStatus');
-    renderDevicePicker();
     if(status){
       const label = mode==='connected'
         ? (macAccessibilityBlocked() ? 'Input device connected; macOS Accessibility permission required' : 'Input device connected')
+        : mode==='unresponsive' ? 'Input device unresponsive; confirming connection'
         : mode==='searching' ? 'Searching for input devices' : 'Input device offline';
       status.setAttribute('aria-label',label);
+      status.dataset.health=mode;
     }
   }
-  // exactly three states, so the user always knows if it's usable
+  // Transport state stays stable while health adds a confirming intermediate.
   function applyStatus(s){
     s = s || {};
-    const statusSignature=JSON.stringify(s);
+    const nextDesktopPlatform=String(s.desktop_platform || '');
+    const nextPermissions=normalizePermissions(s.permissions);
+    const nextConnectedDevices=normalizeDevices(s);
+    const nextAvailableDevices=normalizeAvailableDevices(s);
+    const sourceHealthPresentation=(Array.isArray(s.sources) ? s.sources : []).map(source=>({
+      id:String(source.id || ''),
+      generation:Number(source.generation)||0,
+      lifecycle:String(source.lifecycle || ''),
+      health:String(source.health || ''),
+    }));
+    const deviceHealthPresentation=(Array.isArray(s.devices) ? s.devices : []).map(device=>({
+      id:String(device.id || ''),
+      generation:Number(device.generation)||0,
+      lifecycle:String(device.lifecycle || ''),
+      health:String(device.health || ''),
+    }));
+    const healthPresentation={
+      sources:sourceHealthPresentation,
+      devices:deviceHealthPresentation,
+    };
+    const healthPresentationSignature=JSON.stringify(healthPresentation);
+    const statusSignature=JSON.stringify({
+      connected:!!s.connected,
+      running:!!s.running,
+      profile:String(s.profile || ''),
+      error:String(s.error || ''),
+      layout_id:String(s.layout_id || ''),
+      desktop_platform:nextDesktopPlatform,
+      desktop_capabilities:Array.isArray(s.desktop_capabilities) ? s.desktop_capabilities : [],
+      permissions:nextPermissions,
+      connected_devices:nextConnectedDevices,
+      available_devices:nextAvailableDevices,
+      health:healthPresentation,
+    });
     if(statusSignature===lastAppliedStatusSignature) return;
-    DESKTOP_PLATFORM = String(s.desktop_platform || '');
+    DESKTOP_PLATFORM = nextDesktopPlatform;
     applyShellPlatform();
-    PERMISSIONS = normalizePermissions(s.permissions);
-    CONNECTED_DEVICES = normalizeDevices(s);
-    AVAILABLE_DEVICES = normalizeAvailableDevices(s);
+    PERMISSIONS = nextPermissions;
+    CONNECTED_DEVICES = nextConnectedDevices;
+    AVAILABLE_DEVICES = nextAvailableDevices;
+    const devicePresentationSignature=JSON.stringify({
+      connected:CONNECTED_DEVICES,
+      available:AVAILABLE_DEVICES,
+    });
+    const devicePresentationChanged=
+      devicePresentationSignature!==applyStatus.devicePresentationSignature;
+    const healthPresentationChanged=
+      healthPresentationSignature!==applyStatus.healthPresentationSignature;
     const choices=deviceChoices();
-    if(VIEW_DEVICE_ID && !choices.some(device=>device.id===VIEW_DEVICE_ID)){
+    if(VIEW_DEVICE_ID && choices.length && !choices.some(device=>device.id===VIEW_DEVICE_ID)){
       VIEW_DEVICE_ID=null;
     }
     if(!VIEW_DEVICE_ID){
@@ -859,12 +882,14 @@
       ? viewDevice.layout_id
       : (DEVICE_LAYOUTS[s.layout_id] ? s.layout_id : null);
     const layoutChanged = nextLayoutId ? applyLayout(nextLayoutId) : false;
-    if(s.connected){
-      setDeviceStatus('connected');
-    } else if(s.running){
-      setDeviceStatus('searching');
-    } else {
-      setDeviceStatus('offline');
+    if(devicePresentationChanged) renderDevicePicker();
+    setDeviceStatus(currentDeviceStatusMode(!!s.running));
+    if(healthPresentationChanged){
+      applyStatus.healthPresentationRevision=
+        (applyStatus.healthPresentationRevision || 0) + 1;
+    }
+    if(healthPresentationChanged || devicePresentationChanged){
+      acknowledgeSourceHealth(s,applyStatus.healthPresentationRevision || 0);
     }
     if(layoutChanged && DETAILS[editTarget]){
       EDIT = editForTrigger(effectiveRaw(selected), selectedTrigger);
@@ -873,6 +898,8 @@
     } else if(layoutChanged){
       renderView();
     }
+    applyStatus.devicePresentationSignature=devicePresentationSignature;
+    applyStatus.healthPresentationSignature=healthPresentationSignature;
     lastAppliedStatusSignature=statusSignature;
   }
 
@@ -948,9 +975,9 @@
         if(isAppOverride){
           const proc=($('#npProc').value||'').split(',').map(s=>s.trim()).filter(Boolean);
           if(!proc.length) return toast('PROCESS REQUIRED');
-          call('createOverride',[base, name, JSON.stringify({process:proc, process_icase:true})], ()=>{ creating=false; editTarget=base+'::'+name; toast('OVERRIDE CREATED'); });
+          profileCall('profile.create-override',{base, name, match:{process:proc, process_icase:true}}, ()=>{ creating=false; editTarget=base+'::'+name; toast('OVERRIDE CREATED'); });
         } else {
-          call('createBaseProfile',[name], ()=>{ creating=false; editTarget=name; toast('PROFILE CREATED'); });
+          profileCall('profile.create-base',{name}, ()=>{ creating=false; editTarget=name; toast('PROFILE CREATED'); });
         }
       });
       $('#npCancel').addEventListener('click',()=>{ creating=false; renderMatchEditor(); });
@@ -964,7 +991,7 @@
       $('#bpSave').addEventListener('click',()=>{
         const name=($('#bpName').value||'').trim();
         if(!name) return toast('NAME REQUIRED');
-        call('setProfileDisplayName',[editTarget, name], ()=>toast('PROFILE SAVED'));
+        profileCall('profile.set-display-name',{profile:editTarget, display_name:name}, ()=>toast('PROFILE SAVED'));
       });
       return;
     }
@@ -981,20 +1008,35 @@
       const title=($('#meTitle').value||'').trim();
       if(!proc.length && !title) return toast('MATCH REQUIRED');
       const match={process:proc, process_icase:true}; if(title) match.title_regex=title;
-      call('setMatch',[editTarget, JSON.stringify(match)], ()=>toast('MATCH SAVED'));
+      profileCall('profile.set-match',{profile:editTarget, match}, ()=>toast('MATCH SAVED'));
     });
     $('#meDelete').addEventListener('click',()=>{
       const t=editTarget;
-      call('deleteProfile',[t], ()=>{ editTarget=DEFAULT_KEY; toast('PROFILE DELETED'); });
+      profileCall('profile.delete',{name:t}, ()=>{ editTarget=DEFAULT_KEY; toast('PROFILE DELETED'); });
     });
   }
 
   // ---- render: model / hotspots ----
   function renderView(){
     const activeImages=currentLayout().images;
-    const hasMultipleViews=Object.keys(activeImages).length>1;
+    const viewIds=Object.keys(activeImages);
     const viewControl=$('.view-control');
-    if(viewControl) viewControl.hidden=!hasMultipleViews;
+    if(viewControl && viewControl.dataset.layout!==currentLayoutId){
+      viewControl.innerHTML='';
+      viewIds.forEach(viewId=>{
+        const button=document.createElement('button');
+        button.className='view-btn';
+        button.dataset.view=viewId;
+        const image=document.createElement('img');
+        image.className='view-thumb';
+        image.alt='';
+        button.appendChild(image);
+        button.addEventListener('click',()=>selectView(viewId));
+        viewControl.appendChild(button);
+      });
+      viewControl.dataset.layout=currentLayoutId;
+    }
+    if(viewControl) viewControl.hidden=viewIds.length<=1;
     $$('.view-btn').forEach(b=>{
       const supported=!!activeImages[b.dataset.view];
       b.hidden=!supported;
@@ -1054,7 +1096,7 @@
         const pending=composedBindingForEdit();
         selectedTrigger=t.id;
         EDIT=editForTrigger(pending||effectiveRaw(selected), selectedTrigger);
-        recording=false;
+        abandonRec();
         renderInspector();
       });
       row.appendChild(b);
@@ -1085,14 +1127,11 @@
     const value=mouseAccelValue(slider.value);
     MOUSE_CFG.acceleration=value;
     if(mouseAccelSaved !== null && Math.abs(value-mouseAccelSaved) < 0.001) return;
-    const finish=res=>{
-      let r={}; try{ r=JSON.parse(res||'{}'); }catch(e){}
-      if(r && r.ok===false){ toast('ERROR: '+(r.error||'failed')); return; }
+    const finish=()=>{
       mouseAccelSaved=value;
       updateActionButtons();
     };
-    if(bridge.setMouseAcceleration) bridge.setMouseAcceleration(value,finish);
-    else finish('{}');
+    executeApplicationCommand('settings.set-mouse-acceleration',{value},finish);
   }
   function renderMouseEditor(){
     const box=$('#valueEditor'); if(!box) return;
@@ -1117,7 +1156,9 @@
   }
   function applyStickPreview(snapshot){
     const dot=$('#axisDot'); if(!dot) return;
-    const stickKey=currentLayout().stickSide || (currentLayoutId==='joycon-r'?'right':'left');
+    const stickKey=currentLayout().stickSide || (
+      currentLayoutId===joyConRDefinition.family.layout_id ? 'right' : 'left'
+    );
     const stick=(snapshot&&snapshot[stickKey])||{x:0,y:0,magnitude:0};
     const clamp=v=>Math.max(-1, Math.min(1, Number(v)||0));
     const x=clamp(stick.x), y=clamp(stick.y);
@@ -1269,7 +1310,7 @@
       b.addEventListener('click',()=>{
         if(inspectorTab===id) return;
         inspectorTab=id;
-        recording=false;
+        abandonRec();
         renderInspector();
       });
       tabs.appendChild(b);
@@ -1318,7 +1359,7 @@
   }
 
   function renderTuneEditor(){
-    recording=false;
+    abandonRec();
     setSectionTitle('#assignmentSection','TRIGGERS');
     setSectionTitle('#modeSection','MODE');
     $('#assignmentSection').style.display='none';
@@ -1420,11 +1461,10 @@
       const isRecording=recording && (EDIT.voice||'hold')===m;
       const set=document.createElement('button'); set.type='button'; set.className='action-record-btn'+(isRecording?' recording':''); set.textContent='REC';
       set.addEventListener('click',e=>{ e.stopPropagation(); if(isRecording){ cancelRec(); return; } EDIT.voice=m; startRec(ks=>{
-        bridge.setVoiceHotkey(m, JSON.stringify(ks), res=>{ let r={}; try{ r=JSON.parse(res); }catch(e){}
-          if(r && r.ok===false){ toast('ERROR: '+(r.error||'failed')); return; }
-          bridge.getVoiceConfig(vj=>{ try{ VOICE_HK=JSON.parse(vj); }catch(e){} renderValueEditor(); preview(); toast(lbl+' HOTKEY SET'); });
+        executeApplicationCommand('settings.set-voice-hotkey',{mode:m,keys:ks},()=>{
+          renderValueEditor(); preview(); toast(lbl+' HOTKEY SET');
         });
-      }, true); });
+      }); });
       bindPseudoButton(row,()=>{ EDIT.voice=m; if(m==='hold') selectedTrigger='press'; renderInspector(); preview(); });
       row.appendChild(set); list.appendChild(row);
     });
@@ -1516,8 +1556,42 @@
     ap.style.removeProperty('border-color');
     ap.style.removeProperty('color');
   }
-  function startRec(cb, leftMods){ recCb=cb; recLeftMods=!!leftMods; recording=true; renderValueEditor(); toast('PRESS A KEY / CHORD · CLICK REC TO CANCEL'); }
-  function cancelRec(){ if(!recording) return; recording=false; recCb=null; renderValueEditor(); toast('CAPTURE CANCELLED'); }
+  function startRec(cb){
+    recCb=cb; recording=true; hostCaptureActive=false;
+    renderValueEditor(); toast('PRESS A KEY / CHORD · CLICK REC TO CANCEL');
+    if(!window.bridge || !bridge.startHostKeyCapture){
+      recording=false; recCb=null; renderValueEditor();
+      toast('KEY CAPTURE REQUIRES THE JOYTYPE HOST');
+      return;
+    }
+    bridge.startHostKeyCapture(res=>{
+      let r={}; try{ r=JSON.parse(res||'{}'); }catch(e){}
+      if(!recording){
+        if(r.ok && bridge.cancelHostKeyCapture) bridge.cancelHostKeyCapture(()=>{});
+        return;
+      }
+      if(r.ok && r.active){
+        hostCaptureActive=true;
+        if(r.platform==='darwin' && r.fn_globe==='best_effort'){
+          toast('FN/GLOBE MAY BE UNAVAILABLE ON THIS KEYBOARD');
+        }
+        return;
+      }
+      recording=false; recCb=null; hostCaptureActive=false; renderValueEditor();
+      toast((r&&r.message)||'KEY CAPTURE IS UNAVAILABLE');
+    });
+  }
+  function cancelRec(){
+    if(!recording && !hostCaptureActive) return;
+    recording=false; recCb=null; hostCaptureActive=false;
+    if(window.bridge && bridge.cancelHostKeyCapture) bridge.cancelHostKeyCapture(()=>{});
+    renderValueEditor(); toast('CAPTURE CANCELLED');
+  }
+  function abandonRec(){
+    if(!recording && !hostCaptureActive) return;
+    recording=false; recCb=null; hostCaptureActive=false;
+    if(window.bridge && bridge.cancelHostKeyCapture) bridge.cancelHostKeyCapture(()=>{});
+  }
   function setType(id){
     const timing={doubleMs:Number(EDIT.doubleMs||DEFAULT_DOUBLE_MS), holdMs:Number(EDIT.holdMs||DEFAULT_HOLD_MS), holdOnRelease:!!EDIT.holdOnRelease};
     EDIT={type:id};
@@ -1525,12 +1599,12 @@
     if(id==='dictation'){ EDIT.voice='hold'; selectedTrigger='press'; }
     if(id==='window') EDIT.direction='forward';
     Object.assign(EDIT,timing);
-    recording=false;
+    abandonRec();
     renderInspector();
   }
 
   function selectButton(btn){ const d=buttonMap[btn]; if(!d) return;
-    selected=btn; recording=false;
+    selected=btn; abandonRec();
     if(!hotspotLayout[view] || !hotspotLayout[view][btn]){ if(!d.fixed){ view=d.view||'3d'; } }
     EDIT = editForTrigger(effectiveRaw(btn), selectedTrigger);
     resetHapticEdit();
@@ -1561,50 +1635,59 @@
     resetHapticEdit();
     renderAll(); }
 
+  function applyApplicationSnapshot(snapshot){
+    const candidateRevision=Number(snapshot&&snapshot.revision)||0;
+    if(candidateRevision < APPLICATION_REVISION) return false;
+    const profile=(snapshot&&snapshot.profile)||{};
+    const documents=Array.isArray(profile.documents)?profile.documents:[];
+    APPLICATION_REVISION=candidateRevision;
+    CONFIGURATION_REVISION=Number(snapshot&&snapshot.configuration_revision)||0;
+    DETAILS={};
+    documents.forEach(document=>{ if(document&&document.name) DETAILS[document.name]=document; });
+    const names=documents.map(document=>document.name);
+    DEFAULT_KEY=profile.default || names.find(name=>DETAILS[name]&&DETAILS[name].isDefault) || 'default';
+    order=[DEFAULT_KEY, ...names.filter(name=>name!==DEFAULT_KEY)];
+    if(!DETAILS[editTarget]) editTarget=DEFAULT_KEY;
+    const settings=(snapshot&&snapshot.settings)||{};
+    const voice=settings.voice||{};
+    VOICE_HK={hold:[].concat(voice.hold||[]),toggle:[].concat(voice.toggle||[])};
+    MOUSE_CFG={...(settings.mouse||{})};
+    mouseAccelSaved=mouseAccelValue(MOUSE_CFG.acceleration);
+    HAPTICS=normalizeHaptics(settings.haptics||{});
+    return true;
+  }
+  function applyPushedApplicationSnapshot(snapshot){
+    const previousConfigurationRevision=CONFIGURATION_REVISION;
+    if(!applyApplicationSnapshot(snapshot)) return false;
+    if(CONFIGURATION_REVISION!==previousConfigurationRevision) loadTarget(editTarget);
+    return true;
+  }
   function refresh(cb){
-    bridge.getProfiles(j=>{
-      let names=JSON.parse(j); let pending=names.length; const det={};
-      const finish=()=>{
-        DETAILS=det;
-        DEFAULT_KEY = names.find(n=>det[n] && det[n].isDefault) || 'default';
-        order = [DEFAULT_KEY, ...names.filter(n=>n!==DEFAULT_KEY)];
-        if(!DETAILS[editTarget]) editTarget=DEFAULT_KEY;
-        bridge.getVoiceConfig(vj=>{ try{ VOICE_HK=JSON.parse(vj); }catch(e){}
-          const done=()=>{ if(cb)cb(); };
-          const loadHaptics=()=>{
-            if(bridge.getHapticsConfig) bridge.getHapticsConfig(hj=>{ try{ HAPTICS=normalizeHaptics(JSON.parse(hj)); }catch(e){} done(); });
-            else done();
-          };
-          if(bridge.getMouseConfig) bridge.getMouseConfig(mj=>{ try{ MOUSE_CFG=JSON.parse(mj); mouseAccelSaved=mouseAccelValue(MOUSE_CFG.acceleration); }catch(e){} loadHaptics(); });
-          else loadHaptics();
-        });
-      };
-      if(!pending){ order=[]; finish(); return; }
-      names.forEach(n=>bridge.getProfileDetail(n, dj=>{ det[n]=JSON.parse(dj); if(--pending===0) finish(); }));
+    bridge.getApplicationSnapshot(j=>{
+      let envelope={}; try{ envelope=JSON.parse(j); }catch(e){}
+      applyApplicationSnapshot(envelope.snapshot||{});
+      if(cb) cb();
     });
   }
-  // Run a bridge mutation; on success refresh DETAILS, let onOk adjust the edit
-  // target, then re-render. On failure surface the error, leave state untouched.
-  function bridgeCall(method, args, onOk){
-    if(!bridge[method]){ toast('ERROR: '+method+' unavailable'); return; }
-    bridge[method](...args, res=>{
-      let r={}; try{ r=JSON.parse(res); }catch(e){}
-      if(r && r.ok===false){ toast('ERROR: '+(r.error||'failed')); return; }
+  function executeApplicationCommand(type, payload, onOk){
+    if(!bridge.executeApplicationCommand){ toast('ERROR: ApplicationFacade unavailable'); return; }
+    const command={contract_version:APPLICATION_FACADE_VERSION,type,expected_configuration_revision:CONFIGURATION_REVISION,...payload};
+    bridge.executeApplicationCommand(JSON.stringify(command),res=>{
+      let result={}; try{ result=JSON.parse(res); }catch(e){}
+      if(result.snapshot) applyApplicationSnapshot(result.snapshot);
+      if(!result.ok){
+        const error=result.error||{};
+        toast('ERROR: '+(error.message||'failed'));
+        loadTarget(editTarget);
+        return;
+      }
+      if(onOk) onOk(result);
+    });
+  }
+  function profileCall(type, payload, onOk){
+    executeApplicationCommand(type,payload,r=>{
       if(onOk) onOk(r);
-    });
-  }
-  function afterWriteReload(r, cb){
-    if(r && r.reload==='deferred'){
-      toast('SAVED · RELOADING');
-      setTimeout(cb, 350);
-    } else {
-      cb();
-    }
-  }
-  function call(method, args, onOk){
-    bridgeCall(method,args,r=>{
-      const refreshAfterWrite=()=>refresh(()=>{ if(onOk) onOk(r); loadTarget(editTarget); });
-      afterWriteReload(r, refreshAfterWrite);
+      loadTarget(editTarget);
     });
   }
 
@@ -1615,28 +1698,29 @@
     const saveHaptics=hapticsDirty();
     if(!saveAction && !saveHaptics) return toast('NOTHING TO APPLY');
     const binding=composedBindingForEdit();
-    let deferredReload = false;
-    const rememberReload = r => { if(r && r.reload==='deferred') deferredReload = true; };
-    const finish=()=>afterWriteReload(
-      deferredReload ? {reload:'deferred'} : null,
-      ()=>refresh(()=>{ toast('APPLIED · '+layerDisplay(editTarget)); loadTarget(editTarget); })
-    );
-    const saveHapticDraft=r=>{
-      rememberReload(r);
+    const finish=()=>{ toast('APPLIED · '+layerDisplay(editTarget)); loadTarget(editTarget); };
+    if(saveAction && saveHaptics && binding){
+      const next=hapticDraftConfig();
+      executeApplicationCommand('configuration.apply-edit',{
+        profile:editTarget,control:selected,action:binding,
+        click:next.click,strength:next.strength,
+      },finish);
+      return;
+    }
+    const saveHapticDraft=()=>{
       if(!saveHaptics) return finish();
-      bridgeCall('setHapticsConfig',[JSON.stringify(hapticDraftConfig())],r2=>{ rememberReload(r2); finish(); });
+      const next=hapticDraftConfig();
+      executeApplicationCommand('settings.set-haptics',{click:next.click,strength:next.strength},finish);
     };
-    if(saveAction && binding) bridgeCall('setBinding',[editTarget, selected, JSON.stringify(binding)], saveHapticDraft);
+    if(saveAction && binding) executeApplicationCommand('profile.set-binding',{profile:editTarget,control:selected,action:binding}, saveHapticDraft);
     else saveHapticDraft();
   }
   function clearEdit(){
     if(buttonMap[selected] && buttonMap[selected].fixed){
       MOUSE_CFG.acceleration=1.0;
-      const finish=res=>{ let r={}; try{ r=JSON.parse(res||'{}'); }catch(e){}
-        if(r && r.ok===false){ toast('ERROR: '+(r.error||'failed')); return; }
+      const finish=()=>{
         mouseAccelSaved=1.0; renderMouseEditor(); updateActionButtons(); toast('POINTER RESET'); };
-      if(bridge.setMouseAcceleration) bridge.setMouseAcceleration(1.0,finish);
-      else finish('{}');
+      executeApplicationCommand('settings.set-mouse-acceleration',{value:1.0},finish);
       return;
     }
     if(inspectorTab==='tune'){
@@ -1652,58 +1736,65 @@
     }
     if(isBaseLayer(editTarget)){
       if(ownRaw(editTarget,selected)===undefined) return;       // nothing bound
-      call('clearBinding',[editTarget, selected], ()=>toast('UNBOUND'));
+      profileCall('profile.clear-binding',{profile:editTarget,control:selected}, ()=>toast('UNBOUND'));
     } else if(isOverride(selected)){
-      call('clearBinding',[editTarget, selected], ()=>toast('RESET TO BASE'));
+      profileCall('profile.clear-binding',{profile:editTarget,control:selected}, ()=>toast('RESET TO BASE'));
     }
   }
   function revertEdit(){
     if(buttonMap[selected] && buttonMap[selected].fixed) return;
-    EDIT=editForTrigger(effectiveRaw(selected), selectedTrigger); resetHapticEdit(); recording=false; renderInspector(); toast('REVERTED');
+    EDIT=editForTrigger(effectiveRaw(selected), selectedTrigger); resetHapticEdit(); abandonRec(); renderInspector(); toast('REVERTED');
   }
 
   // ---- key capture ----
-  const TOKEN = {Enter:'enter',Escape:'esc',Tab:'tab',' ':'space',Spacebar:'space',Backspace:'backspace',
-    Delete:'delete',Insert:'insert',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right',
-    Home:'home',End:'end',PageUp:'pageup',PageDown:'pagedown',Fn:'fn',Function:'fn',Globe:'fn'};
-  function evToken(e){ const k=e.key; if(TOKEN[k]) return TOKEN[k];
-    if(/^F([1-9]|1[0-2])$/.test(k)) return k.toLowerCase();
-    if(k && k.length===1) return k.toLowerCase(); return null; }
-  document.addEventListener('keydown',e=>{
-    if(recording){
-      e.preventDefault();
-      const mods=[], lm=recLeftMods;
-      if(e.ctrlKey)mods.push(lm?'lctrl':'ctrl'); if(e.shiftKey)mods.push(lm?'lshift':'shift');
-      if(e.altKey)mods.push(lm?'lalt':'alt'); if(e.metaKey)mods.push(isMacDesktop() ? (lm?'lcmd':'cmd') : (lm?'lwin':'win'));
-      const t=evToken(e); if(t===null || ['ctrl','shift','alt','win','cmd','meta','super'].includes(t)) return; // wait for a real key
-      const keys=[...mods,t]; recording=false; const cb=recCb; recCb=null;
-      toast('CAPTURED · '+keys.map(keyLabel).join('+'));
-      if(cb) cb(keys);
+  function finishRec(keys){
+    if(!recording) return;
+    recording=false; hostCaptureActive=false;
+    const cb=recCb; recCb=null;
+    toast('CAPTURED · '+keys.map(keyLabel).join('+'));
+    if(cb) cb(keys);
+  }
+  function handleHostKeyCapture(payload){
+    if(!recording) return;
+    let event={}; try{ event=JSON.parse(payload||'{}'); }catch(e){}
+    if(event.kind==='completed'){
+      const keys=Array.isArray(event.tokens) ? event.tokens.map(String) : [];
+      if(keys.length) finishRec(keys);
       return;
     }
+    if(event.kind==='unsupported'){
+      toast(event.message||'THIS KEY IS NOT AVAILABLE FOR CAPTURE');
+      return;
+    }
+    if(event.kind==='cancelled'){
+      recording=false; recCb=null; hostCaptureActive=false; renderValueEditor();
+      toast(event.reason==='focus_lost'
+        ? 'CAPTURE CANCELLED · WINDOW LOST FOCUS'
+        : 'CAPTURE CANCELLED');
+    }
+  }
+  // ---- static wiring ----
+  document.addEventListener('keydown',e=>{
     if(e.target && /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
     if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){ e.preventDefault(); applyEdit(); return; }
   });
-
-  // ---- static wiring ----
   $('#applyButton').addEventListener('click',applyEdit);
   $('#clearButton').addEventListener('click',clearEdit);
   $('#revertButton').addEventListener('click',revertEdit);
   $('#newProfile').addEventListener('click',()=>{ creating='profile'; renderMatchEditor(); });
   $('#newOverride').addEventListener('click',()=>{ creating='override'; renderMatchEditor(); });
-  $$('.view-btn').forEach(b=>b.addEventListener('click',()=>selectView(b.dataset.view)));
   const devicePickerButton=$('#devicePickerButton');
   const devicePickerMenu=$('#devicePickerMenu');
   if(devicePickerButton) devicePickerButton.addEventListener('click',e=>{
     e.stopPropagation();
     setDevicePickerOpen(!DEVICE_PICKER_OPEN);
   });
-  if(devicePickerMenu) devicePickerMenu.addEventListener('click',e=>{
-    const option=e.target.closest('.device-option');
-    if(!option) return;
-    e.stopPropagation();
-    chooseDevice(option.dataset.deviceId);
-  });
+  if(devicePickerMenu){
+    // Commit before a live status render can replace the option between the
+    // pointer-down and click events. Keep click for keyboard activation.
+    devicePickerMenu.addEventListener('pointerdown',chooseDeviceFromPointerEvent);
+    devicePickerMenu.addEventListener('click',chooseDeviceFromPointerEvent);
+  }
   const skipDeviceWait=$('#skipDeviceWait');
   if(skipDeviceWait) skipDeviceWait.addEventListener('click',e=>{
     e.stopPropagation();
@@ -1759,118 +1850,13 @@
     applyAppVersion();
     bridge.getStatus(s=>applyStatus(JSON.parse(s)));
     if(bridge.statusChanged&&bridge.statusChanged.connect) bridge.statusChanged.connect(s=>applyStatus(JSON.parse(s)));
+    if(bridge.applicationSnapshotChanged&&bridge.applicationSnapshotChanged.connect) bridge.applicationSnapshotChanged.connect(s=>{ const envelope=JSON.parse(s); applyPushedApplicationSnapshot(envelope.snapshot||{}); });
+    if(bridge.hostKeyCaptureEvent&&bridge.hostKeyCaptureEvent.connect) bridge.hostKeyCaptureEvent.connect(handleHostKeyCapture);
     refresh(()=>{ editTarget=DEFAULT_KEY; loadTarget(DEFAULT_KEY); });
   }
   if(typeof qt!=='undefined' && qt.webChannelTransport){
     new QWebChannel(qt.webChannelTransport, ch=>{ window.bridge=ch.objects.bridge; boot(); });
   } else {
-    window.bridge = makeMock(); boot();
-  }
-
-  // ---- mock bridge (browser preview): state is local, defaults come from YAML-derived JSON ----
-  function makeMock(){
-    const requestedMockLayout = new URLSearchParams(location.search).get('layout');
-    let mockLayout = DEVICE_LAYOUTS[requestedMockLayout] ? requestedMockLayout : 'joycon-l';
-    const mockOffline = new URLSearchParams(location.search).get('offline')==='1';
-    const mockAccessibilityBlocked = new URLSearchParams(location.search).get('accessibility')==='0';
-    const previewPlatform = initialDesktopPlatform();
-    const previewConfigUrl = 'preview-config.json?v=joycon-r-2';
-    let previewReady = false;
-    let previewLoading = false;
-    let previewWaiters = [];
-    let P = {};
-    let V = {hold:[], toggle:[]};
-    let M = {};
-    let H = {click:[], strength:'medium'};
-    const mockControlsFor = layout => layout === 'gamepad'
-      ? ['A','B','X','Y','PLUS','MINUS','HOME','CAPTURE','L3','R3','UP','DOWN','LEFT','RIGHT','L','R','ZL','ZR']
-      : layout === 'iine-mini'
-        ? ['A','B','UP','DOWN','LEFT','RIGHT']
-      : layout === 'joycon-r'
-        ? ['A','B','X','Y','PLUS','HOME','RIGHT_SL','RIGHT_SR','R','ZR']
-        : ['ZL','L','UP','DOWN','LEFT','RIGHT','MINUS','CAPTURE','L3','LEFT_SL','LEFT_SR'];
-    const J=x=>JSON.stringify(x);
-    const clone = value => JSON.parse(JSON.stringify(value));
-    const emptyProfile = name => ({name,displayName:name,base:null,isBase:true,isOverride:false,isDefault:name==='default',match:null,bindings:{}});
-    const platformConfigKey = platform => platform === 'darwin' ? 'darwin' : 'default';
-    const applyPreviewConfig = data => {
-      const platforms = data && data.platforms ? data.platforms : {};
-      const payload = platforms[platformConfigKey(previewPlatform)] || platforms.default || {};
-      P = clone(payload.profiles || {});
-      if(!Object.keys(P).length) P = {default:emptyProfile('default')};
-      V = clone(payload.voice || {hold:[], toggle:[]});
-      M = clone(payload.mouse || {});
-      H = normalizeHaptics(payload.haptics || {click:[], strength:'medium'});
-    };
-    const finishPreviewLoad = data => {
-      applyPreviewConfig(data || {});
-      previewReady = true;
-      previewLoading = false;
-      const waiters = previewWaiters.splice(0);
-      waiters.forEach(fn=>fn());
-    };
-    const withPreviewConfig = cb => {
-      if(previewReady){ cb(); return; }
-      previewWaiters.push(cb);
-      if(previewLoading) return;
-      previewLoading = true;
-      if(typeof fetch !== 'function'){
-        console.warn('JoyType preview config unavailable: fetch is not supported');
-        finishPreviewLoad({});
-        return;
-      }
-      fetch(previewConfigUrl,{cache:'no-store'})
-        .then(res=>{ if(!res.ok) throw new Error('HTTP '+res.status); return res.json(); })
-        .then(finishPreviewLoad)
-        .catch(err=>{
-          console.warn('JoyType preview config unavailable:', err);
-          finishPreviewLoad({});
-        });
-    };
-    withPreviewConfig(()=>{});
-    const mockPermissions = () => previewPlatform === 'darwin'
-      ? [{id:'accessibility',label:'Accessibility',granted:!mockAccessibilityBlocked,required:true,detail:mockAccessibilityBlocked?'Enable JoyType in System Settings > Privacy & Security > Accessibility.':''}]
-      : [];
-    const mockAvailableDevices = () => [
-      {id:'mock-left',name:'Joy-Con (L)',adapter:'joycon-hid',layout_id:'joycon-l',battery:3,charging:false,controls:mockControlsFor('joycon-l'),capabilities:['haptic.click']},
-      {id:'mock-right',name:'Joy-Con (R)',adapter:'joycon-hid',layout_id:'joycon-r',battery:3,charging:false,controls:mockControlsFor('joycon-r'),capabilities:['haptic.click']},
-      {id:'sdl:iine-demo:0',name:'IINE Gamebrick Mini',adapter:'iine-mini',layout_id:'iine-mini',battery:4,charging:false,controls:mockControlsFor('iine-mini'),capabilities:[]},
-    ];
-    const mockStatusFor = layout => {
-      const common={running:true,profile:'default',desktop_platform:previewPlatform,permissions:mockPermissions(),available_devices:mockAvailableDevices()};
-      if(mockOffline) return {...common,connected:false,battery:-1,charging:false,device:'',layout_id:'',controls:[],devices:[]};
-      if(layout==='iine-mini') return {...common,connected:true,battery:4,charging:false,device:'Input devices',layout_id:'',controls:[],devices:[
-        {id:'mock-left',name:'Joy-Con (L)',layout_id:'joycon-l',battery:3,charging:false,controls:mockControlsFor('joycon-l')},
-        {id:'mock-right',name:'Joy-Con (R)',layout_id:'joycon-r',battery:3,charging:false,controls:mockControlsFor('joycon-r')},
-        {id:'sdl:iine-demo:0',name:'IINE Gamebrick Mini',layout_id:'iine-mini',battery:4,charging:false,controls:mockControlsFor('iine-mini')},
-      ]};
-      return {...common,connected:true,battery:3,charging:false,device:'Input devices',layout_id:'',controls:[],devices:[
-        {id:'mock-left',name:'Joy-Con (L)',layout_id:'joycon-l',battery:3,charging:false,controls:mockControlsFor('joycon-l')},
-        {id:'mock-right',name:'Joy-Con (R)',layout_id:'joycon-r',battery:3,charging:false,controls:mockControlsFor('joycon-r')},
-        {id:'sdl:iine-demo:0',name:'IINE Gamebrick Mini',layout_id:'iine-mini',battery:4,charging:false,controls:mockControlsFor('iine-mini')},
-      ]};
-    };
-    return {
-      getAppVersion:cb=>cb('0.0.5'),
-      getStatus:cb=>cb(J(mockStatusFor(mockLayout))),
-      getVoiceConfig:cb=>withPreviewConfig(()=>cb(J(V))),
-      setVoiceHotkey:(m,kj,cb)=>withPreviewConfig(()=>{ V[m]=JSON.parse(kj); cb(J({ok:true})); }),
-      getMouseConfig:cb=>withPreviewConfig(()=>cb(J(M))),
-      getHapticsConfig:cb=>withPreviewConfig(()=>cb(J(H))),
-      setHapticsConfig:(hj,cb)=>withPreviewConfig(()=>{ const next=JSON.parse(hj); H.click=[].concat(next.click||[]); H.strength=normalizeStrength(next.strength); cb(J({ok:true})); }),
-      getStickState:cb=>{ const t=Date.now()/650; cb(J({left:{x:Math.sin(t)*0.55,y:Math.cos(t*0.8)*0.42,magnitude:0.65},right:{x:Math.cos(t)*0.45,y:Math.sin(t*0.7)*0.5,magnitude:0.62}})); },
-      setMouseAcceleration:(v,cb)=>withPreviewConfig(()=>{ M.acceleration=Number(v); cb(J({ok:true})); }),
-      getProfiles:cb=>withPreviewConfig(()=>cb(J(Object.keys(P)))),
-      getProfileDetail:(n,cb)=>withPreviewConfig(()=>cb(J(P[n]?P[n]:{error:'?'}))),
-      setBinding:(p,b,a,cb)=>withPreviewConfig(()=>{ if(!P[p])return cb(J({ok:false,error:'unknown profile'})); P[p].bindings[b]=JSON.parse(a); cb(J({ok:true})); }),
-      clearBinding:(p,b,cb)=>withPreviewConfig(()=>{ if(!P[p])return cb(J({ok:false,error:'unknown profile'})); delete P[p].bindings[b]; cb(J({ok:true})); }),
-      setMatch:(p,m,cb)=>withPreviewConfig(()=>{ if(!P[p])return cb(J({ok:false,error:'unknown profile'})); P[p].match=JSON.parse(m); cb(J({ok:true})); }),
-      setProfileDisplayName:(p,n,cb)=>withPreviewConfig(()=>{ if(!P[p])return cb(J({ok:false,error:'unknown profile'})); P[p].displayName=String(n||'').trim()||P[p].displayName; cb(J({ok:true})); }),
-      createBaseProfile:(n,cb)=>withPreviewConfig(()=>{ if(P[n])return cb(J({ok:false,error:'exists'})); P[n]={name:n,displayName:n,base:null,isBase:true,isOverride:false,isDefault:false,match:null,bindings:{}}; cb(J({ok:true})); }),
-      createOverride:(base,n,m,cb)=>withPreviewConfig(()=>{ const id=base+'::'+n; if(P[id])return cb(J({ok:false,error:'exists'})); P[id]={name:id,displayName:n,base:base,isBase:false,isOverride:true,isDefault:false,match:JSON.parse(m),bindings:{}}; cb(J({ok:true})); }),
-      createProfile:(n,m,cb)=>withPreviewConfig(()=>{ const id='default::'+n; if(P[id])return cb(J({ok:false,error:'exists'})); P[id]={name:id,displayName:n,base:'default',isBase:false,isOverride:true,isDefault:false,match:JSON.parse(m),bindings:{}}; cb(J({ok:true})); }),
-      deleteProfile:(n,cb)=>withPreviewConfig(()=>{ if(n==='default')return cb(J({ok:false,error:'cannot delete default'})); delete P[n]; cb(J({ok:true})); }),
-      pickExe:cb=>cb('demoapp'),
-    };
+    throw new Error('JoyType desktop Host is unavailable');
   }
 })();

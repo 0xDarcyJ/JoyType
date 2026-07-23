@@ -1,6 +1,6 @@
 """macOS input injection and foreground-app inspection.
 
-The public surface mirrors ``windows_util`` so ``MacDesktopAdapter`` can stay a
+The public surface mirrors ``windows_util`` so ``MacDesktopEffects`` can stay a
 thin platform wrapper. PyObjC imports are intentionally lazy: key-name
 validation can run without Quartz installed, while real desktop automation
 raises a clear dependency error.
@@ -11,7 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 from pathlib import Path
-import queue
 import subprocess
 import threading
 from typing import Iterable, Optional
@@ -227,13 +226,8 @@ for _token, _code in KEY_CODES.items():
     _KEY_CODE_TO_NAME.setdefault(_code, _token)
 
 _HELD_MODIFIER_FLAGS = 0
-_SWITCHER_COMMIT_MS = 800
 _SWITCHER_LOCK = threading.Lock()
-_SWITCHER_TIMER: threading.Timer | None = None
 _SWITCHER_COMMAND_HELD = False
-_SWITCHER_TASKS: queue.Queue[bool] = queue.Queue()
-_SWITCHER_WORKER_LOCK = threading.Lock()
-_SWITCHER_WORKER: threading.Thread | None = None
 
 
 def resolve_key(name: str) -> int:
@@ -375,7 +369,6 @@ def release_all_modifiers() -> None:
         except Exception:
             pass
     _HELD_MODIFIER_FLAGS = 0
-    _cancel_pending_system_switches()
     _release_system_switcher()
 
 
@@ -624,23 +617,8 @@ def _run_osascript(script: str) -> bool:
     return result.returncode == 0
 
 
-def _arm_system_switcher_commit_locked() -> None:
-    global _SWITCHER_TIMER
-    if _SWITCHER_TIMER is not None:
-        _SWITCHER_TIMER.cancel()
-    _SWITCHER_TIMER = threading.Timer(
-        _SWITCHER_COMMIT_MS / 1000.0,
-        _commit_system_switcher,
-    )
-    _SWITCHER_TIMER.daemon = True
-    _SWITCHER_TIMER.start()
-
-
 def _release_system_switcher_locked() -> None:
-    global _SWITCHER_COMMAND_HELD, _SWITCHER_TIMER
-    if _SWITCHER_TIMER is not None:
-        _SWITCHER_TIMER.cancel()
-        _SWITCHER_TIMER = None
+    global _SWITCHER_COMMAND_HELD
     _run_osascript(
         'tell application "System Events"\n'
         "  key up command\n"
@@ -655,59 +633,13 @@ def _release_system_switcher() -> None:
         _release_system_switcher_locked()
 
 
-def _commit_system_switcher() -> None:
-    with _SWITCHER_LOCK:
-        _release_system_switcher_locked()
-
-
-def _ensure_system_switcher_worker() -> None:
-    global _SWITCHER_WORKER
-    with _SWITCHER_WORKER_LOCK:
-        if _SWITCHER_WORKER is not None and _SWITCHER_WORKER.is_alive():
-            return
-        _SWITCHER_WORKER = threading.Thread(
-            target=_system_switcher_worker,
-            name="macos-system-switcher",
-            daemon=True,
-        )
-        _SWITCHER_WORKER.start()
-
-
-def _system_switcher_worker() -> None:
-    while True:
-        forward = _SWITCHER_TASKS.get()
-        try:
-            if not _switch_window_via_system_events(forward=forward):
-                log.info("macos switch_window falling back to direct activation")
-                _activate_window_direct(forward=forward)
-        except Exception:
-            log.exception("queued macOS window switch failed")
-        finally:
-            _SWITCHER_TASKS.task_done()
-
-
-def _cancel_pending_system_switches() -> None:
-    while True:
-        try:
-            _SWITCHER_TASKS.get_nowait()
-        except queue.Empty:
-            return
-        else:
-            _SWITCHER_TASKS.task_done()
-
-
-def _wait_for_system_switcher_idle() -> None:
-    """Wait for queued switch steps; intended for deterministic tests."""
-    _SWITCHER_TASKS.join()
-
-
 def _switch_window_via_system_events(forward: bool = True) -> bool:
     """Use macOS's real Command+Tab switcher through System Events.
 
     Quartz-injected Cmd+Tab is ignored by the system switcher on recent macOS
     builds. System Events can still drive the same switcher, including holding
     Command across repeated Joy-Con presses so the native overlay remains
-    visible until the short commit timer releases it.
+    visible until ActionRuntime submits the matching commit effect.
     """
     global _SWITCHER_COMMAND_HELD
     step = "key code 48" if forward else "key code 48 using shift down"
@@ -722,11 +654,9 @@ def _switch_window_via_system_events(forward: bool = True) -> bool:
         if not _run_osascript(f'tell application "System Events" to {step}'):
             _release_system_switcher_locked()
             return False
-        _arm_system_switcher_commit_locked()
         log.info(
-            "macos switch_window via system switcher forward=%s commit_ms=%s",
+            "macos switch_window via system switcher forward=%s",
             forward,
-            _SWITCHER_COMMIT_MS,
         )
         return True
 
@@ -763,11 +693,24 @@ def _activate_window_direct(forward: bool = True) -> bool:
     return False
 
 
+def step_window_switcher(forward: bool = True) -> bool:
+    """Perform one native app-switch step on ActionRuntime's blocking lane."""
+    if _switch_window_via_system_events(forward=forward):
+        return True
+    log.info("macos switch_window falling back to direct activation")
+    return _activate_window_direct(forward=forward)
+
+
+def commit_window_switcher() -> None:
+    """Release native window-switch state after the runtime commit delay."""
+    _release_system_switcher()
+
+
 def switch_window(forward: bool = True) -> bool:
-    """Queue one native app-switch step without blocking HID report intake."""
-    _ensure_system_switcher_worker()
-    _SWITCHER_TASKS.put(bool(forward))
-    return True
+    """Compatibility wrapper for one immediately committed switch step."""
+    switched = step_window_switcher(forward=forward)
+    commit_window_switcher()
+    return switched
 
 
 def _front_window_title(q, pid: int | None) -> str:

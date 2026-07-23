@@ -15,23 +15,11 @@ from dataclasses import dataclass, replace
 from typing import Callable, Iterator, Protocol
 
 from .device import DeviceInfo, DeviceRuntimeStatus, InputReadSettings
+from .device_definition import IINE_MINI_DEVICE_DEFINITION
 from .state import Button, ControllerState
 
 
 log = logging.getLogger(__name__)
-
-
-IINE_MINI_CONTROLS = tuple(
-    button.value
-    for button in (
-        Button.A,
-        Button.B,
-        Button.UP,
-        Button.DOWN,
-        Button.LEFT,
-        Button.RIGHT,
-    )
-)
 
 
 @dataclass(frozen=True)
@@ -43,17 +31,19 @@ class SdlDeviceProfile:
     capabilities: tuple[str, ...]
 
 
+IINE_MINI_CONTROLS = IINE_MINI_DEVICE_DEFINITION.family.controls
 IINE_MINI_PROFILE = SdlDeviceProfile(
-    layout_id="iine-mini",
-    controls=IINE_MINI_CONTROLS,
-    capabilities=(),
+    layout_id=IINE_MINI_DEVICE_DEFINITION.family.layout_id,
+    controls=IINE_MINI_DEVICE_DEFINITION.family.controls,
+    capabilities=IINE_MINI_DEVICE_DEFINITION.family.capabilities,
 )
 
-IINE_MINI_DISPLAY_NAME = "IINE Gamebrick Mini"
+IINE_MINI_DISPLAY_NAME = IINE_MINI_DEVICE_DEFINITION.family.display_name
 # Observed Windows SDL GUID for the Mini's non-XInput "Wireless Controller"
 # mode. Its localized raw name is mojibake-prone, so accept this exact stable
 # identity rather than guessing from a generic name or transient HID path.
 IINE_MINI_WIRELESS_GUID = "0300315453430000099b000000000000"
+IINE_MINI_REMOVAL_CONFIRM_S = 2.0
 
 _IINE_MINI_BUTTONS = {
     "south": Button.A,
@@ -102,6 +92,10 @@ class SdlGamepadHandle(Protocol):
 
     def close(self) -> None:
         ...
+
+
+class _SdlSnapshotSilent(Exception):
+    """The native source is silent while a disconnect is being confirmed."""
 
 
 class SdlGamepadBackend(Protocol):
@@ -198,19 +192,63 @@ class PygameSdlBackend:
 class _PygameRawIineHandle:
     """Verified six-control reader for the Mini's Wireless Controller mode."""
 
-    def __init__(self, pygame_module, joystick, battery_mapper) -> None:
+    def __init__(
+        self,
+        pygame_module,
+        joystick,
+        battery_mapper,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        removal_confirm_s: float = IINE_MINI_REMOVAL_CONFIRM_S,
+    ) -> None:
         self._pygame = pygame_module
         self._joystick = joystick
         self._battery_mapper = battery_mapper
+        self._clock = clock
+        self._removal_confirm_s = max(0.0, float(removal_confirm_s))
+        self._removal_seen_at: float | None = None
         self._battery = (-1, False)
         self._battery_checked_at = 0.0
+        get_instance_id = getattr(self._joystick, "get_instance_id", None)
+        self._instance_id = (
+            int(get_instance_id()) if callable(get_instance_id) else None
+        )
+
+    def _removed_event_seen(self) -> bool:
+        """Consume the native removal event for this exact SDL instance."""
+
+        event_type = getattr(self._pygame, "JOYDEVICEREMOVED", None)
+        get_events = getattr(self._pygame.event, "get", None)
+        if event_type is None or self._instance_id is None or not callable(get_events):
+            return False
+        for event in get_events(event_type):
+            removed_instance = getattr(
+                event,
+                "instance_id",
+                getattr(event, "instanceid", None),
+            )
+            if removed_instance is None:
+                continue
+            try:
+                if int(removed_instance) == self._instance_id:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
 
     def read_snapshot(self, timeout_ms: int) -> SdlGamepadSnapshot:
         if timeout_ms > 0:
             time.sleep(timeout_ms / 1000.0)
         self._pygame.event.pump()
+        removal_seen = self._removed_event_seen()
         get_attached = getattr(self._joystick, "get_attached", None)
         if callable(get_attached) and not get_attached():
+            removal_seen = True
+        if removal_seen and self._removal_seen_at is None:
+            self._removal_seen_at = self._clock()
+        if self._removal_seen_at is not None:
+            if self._clock() - self._removal_seen_at < self._removal_confirm_s:
+                raise _SdlSnapshotSilent("Gamepad disconnect is being confirmed")
             raise ConnectionError("Gamepad disconnected")
 
         pressed: set[str] = set()
@@ -252,6 +290,7 @@ class _PumpedSnapshotHandle:
         self._condition = threading.Condition()
         self._latest: SdlGamepadSnapshot | None = None
         self._error: BaseException | None = None
+        self._silent = False
         self._serial = 0
         self._read_serial = 0
 
@@ -259,12 +298,21 @@ class _PumpedSnapshotHandle:
         with self._condition:
             self._latest = snapshot
             self._error = None
+            self._silent = False
+            self._serial += 1
+            self._condition.notify_all()
+
+    def publish_silence(self) -> None:
+        with self._condition:
+            self._silent = True
+            self._error = None
             self._serial += 1
             self._condition.notify_all()
 
     def publish_error(self, error: BaseException) -> None:
         with self._condition:
             self._error = error
+            self._silent = False
             self._serial += 1
             self._condition.notify_all()
 
@@ -279,6 +327,9 @@ class _PumpedSnapshotHandle:
                 self._condition.wait(timeout_s)
             if self._error is not None:
                 raise ConnectionError(str(self._error)) from self._error
+            if self._silent:
+                self._read_serial = self._serial
+                raise _SdlSnapshotSilent("Gamepad snapshot is temporarily silent")
             if self._latest is None:
                 raise ConnectionError("Gamepad has not produced an input sample")
             self._read_serial = self._serial
@@ -366,6 +417,8 @@ class MainThreadPumpedSdlBackend:
         for device_id, native, proxy in items:
             try:
                 proxy.publish(native.read_snapshot(timeout_ms=0))
+            except _SdlSnapshotSilent:
+                proxy.publish_silence()
             except BaseException as exc:  # noqa: BLE001 - forwarded to session
                 proxy.publish_error(exc)
                 failed.append(device_id)
@@ -378,6 +431,11 @@ class MainThreadPumpedSdlBackend:
                     native.close()
                 except Exception:
                     pass
+        if failed:
+            # Native SDL enumeration can block the Qt thread long enough to
+            # miss the backend-to-UI health latency gate.  Give the queued
+            # offline snapshot a full event-loop turn before rediscovery.
+            self._last_refresh = time.monotonic()
 
     def discover(self) -> list[SdlGamepadDescriptor]:
         with self._lock:
@@ -430,7 +488,10 @@ class SdlGamepadSession:
     def read_states(self, settings: InputReadSettings) -> Iterator[ControllerState]:
         del settings  # The IINE Mini exposes no analog controls.
         while not self._stop_reading.is_set():
-            snapshot = self._handle.read_snapshot(timeout_ms=8)
+            try:
+                snapshot = self._handle.read_snapshot(timeout_ms=8)
+            except _SdlSnapshotSilent:
+                continue
             if self._stop_reading.is_set():
                 break
             buttons = normalize_sdl_snapshot_buttons(
@@ -522,6 +583,13 @@ class IineMiniAdapter:
             self._iine_wireless_battery_fallback = (  # type: ignore[assignment]
                 iine_wireless_battery_fallback
             )
+        self._prime_battery_fallback(self._iine_wireless_battery_fallback)
+
+    @staticmethod
+    def _prime_battery_fallback(fallback: BatteryFallback | None) -> None:
+        prime = getattr(fallback, "prime", None)
+        if callable(prime):
+            prime()
 
     def _battery_fallback_for(
         self,
@@ -558,19 +626,24 @@ class IineMiniAdapter:
                         battery=battery,
                         charging=charging,
                     )
+                else:
+                    # The adapter is created before a hot-plugged IINE exists.
+                    # Restart a completed cold-cache miss as soon as its exact
+                    # identity appears instead of waiting for the 30 s cadence.
+                    self._prime_battery_fallback(fallback)
             catalog.append(descriptor)
         return catalog
 
     @staticmethod
     def _info(descriptor: SdlGamepadDescriptor) -> DeviceInfo:
-        profile = descriptor.profile
+        family = IINE_MINI_DEVICE_DEFINITION.family
         return DeviceInfo(
             id=descriptor.id,
-            display_name=descriptor.display_name,
+            display_name=family.display_name,
             adapter_name=IineMiniAdapter.name,
-            layout_id=profile.layout_id,
-            controls=profile.controls,
-            capabilities=profile.capabilities,
+            layout_id=family.layout_id,
+            controls=family.controls,
+            capabilities=family.capabilities,
             battery=descriptor.battery,
             charging=descriptor.charging,
             physical_id=descriptor.id,
@@ -616,6 +689,12 @@ class IineMiniAdapter:
         def session_closed() -> None:
             with self._catalog_lock:
                 self._active_sessions = max(0, self._active_sessions - 1)
+                no_active_sessions = self._active_sessions == 0
+            if no_active_sessions:
+                fallback = self._battery_fallback_for(descriptor)
+                reset = getattr(fallback, "reset", None)
+                if callable(reset):
+                    reset()
 
         return SdlGamepadSession(
             handle,

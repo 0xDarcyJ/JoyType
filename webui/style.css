@@ -957,6 +957,7 @@
   .brand{font-size:28px;letter-spacing:0}
   .version,.model-code{display:none!important}
   .workspace-device{position:relative;display:inline-flex;align-items:center;gap:18px;max-width:620px}
+  .workspace-device[data-health="unresponsive"]::after{content:"UNRESPONSIVE · CONFIRMING";display:inline-flex;align-items:center;min-height:22px;padding:0 8px;border:1px solid #a36d18;border-radius:var(--radius);background:#fff1c8;color:#6d470c;font-size:10px;font-weight:700;letter-spacing:.08em;white-space:nowrap}
   .workspace-device>.device-title[hidden]{display:none!important}
   .device-title-picker{appearance:none;max-width:520px;display:flex;align-items:center;gap:18px;padding:0;border:0;background:transparent;color:#263031;text-align:left;cursor:pointer}
   .device-title-picker[hidden]{display:none!important}
@@ -1019,7 +1020,6 @@
   #modelStage{inset:86px 0 24px 0}
   #modelWrap.view-3d{width:400px;height:690px;left:50%;top:51.4%}
   #modelWrap.view-top{width:440px;height:345px;left:50%;top:50%}
-  #modelWrap.layout-gamepad{width:660px;height:430px;left:50%;top:54%}
   #modelWrap.layout-iine-mini{width:540px;height:372px;left:50%;top:54%}
   .workspace-controls{right:var(--grid-panel-x);top:24px;bottom:auto;height:auto}
   .workspace-controls{gap:10px}
@@ -1036,7 +1036,6 @@
   .no-device-content{display:grid;justify-items:center;align-items:center;gap:24px;transform:translate(-10px,-10px)}
   .no-device-brand{font-family:var(--font-display);font-size:52px;font-weight:900;line-height:1;letter-spacing:0;color:#171a1b}
   .no-device-bloom{width:350px;height:234px;overflow:visible}
-  .no-device-particle{fill:var(--orange);transition:opacity .18s ease}
   .no-device-status{font-family:var(--font-tech);font-size:12px;font-weight:900;letter-spacing:3.2px;color:#667372}
   .no-device-skip{appearance:none;margin-top:0;border:0;padding:0;background:transparent;color:#667372;font-family:var(--font-tech);font-size:10px;font-weight:900;line-height:1;letter-spacing:2px;cursor:pointer}
   .no-device-skip:focus-visible{color:#3c4747;outline:none;text-decoration:underline;text-underline-offset:4px}

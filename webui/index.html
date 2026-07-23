@@ -23,7 +23,7 @@
     #modelWrap{position:absolute;left:50%;top:51.4%;width:400px;height:690px;transform:translate(-50%,-50%)}
     #modelImage{width:100%;height:100%;object-fit:contain;display:block}
   </style>
-  <link rel="stylesheet" href="style.css?v=loading-optical-center-1">
+  <link rel="stylesheet" href="style.css?v=scanning-canvas-1">
   <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
 </head>
 <body>
@@ -57,9 +57,9 @@
       <section class="workspace" id="workspace">
         <div class="workspace-head">
           <div class="workspace-device" id="deviceStatus" aria-label="Input device connected">
-            <div class="device-title" id="deviceTitle">JOY-CON L</div>
+            <div class="device-title" id="deviceTitle">INPUT DEVICE</div>
             <button class="device-title-picker" id="devicePickerButton" type="button" aria-haspopup="listbox" aria-expanded="false" hidden>
-              <span class="device-title" id="devicePickerLabel">JOY-CON L</span>
+              <span class="device-title" id="devicePickerLabel">INPUT DEVICE</span>
               <span class="device-picker-chevron" aria-hidden="true"></span>
             </button>
             <span class="workspace-device-battery" id="workspaceDeviceBattery" hidden></span>
@@ -77,13 +77,10 @@
           </div>
         </div>
         <div id="modelStage" aria-label="Input device model">
-          <div id="modelWrap" class="view-3d"><img id="modelImage" draggable="false" alt="Input device view" src="img/model_3d.webp?v=joycon-detail-4"><div id="hotspots"></div></div>
+          <div id="modelWrap" class="view-3d"><img id="modelImage" draggable="false" alt="Input device view"><div id="hotspots"></div></div>
         </div>
         <div class="workspace-controls">
-          <div class="control-group view-control">
-            <button class="view-btn active" data-view="3d" aria-label="3D view"><img class="view-thumb" src="img/model_3d.webp?v=joycon-detail-4" alt=""></button>
-            <button class="view-btn" data-view="top" aria-label="Top view"><img class="view-thumb" src="img/model_top.webp?v=joycon-r-2" alt=""></button>
-          </div>
+          <div class="control-group view-control"></div>
         </div>
         <div id="toast" role="status"></div>
       </section>
@@ -93,10 +90,10 @@
           <div class="state-block selected-section" id="selectedSection">
             <div class="section-title"><span>BUTTON</span></div>
             <div class="selected-display">
-              <div class="big-orb" id="inspectNo">08</div>
+              <div class="big-orb" id="inspectNo">--</div>
               <div class="selected-copy">
-                <div class="big-name" id="inspectName">SL</div>
-                <div class="group" id="inspectGroup">RAIL</div>
+                <div class="big-name" id="inspectName">INPUT</div>
+                <div class="group" id="inspectGroup">CONTROL</div>
               </div>
               <span class="sel-dot"></span><span class="selected-word" id="bindState">OVERRIDE</span>
             </div>
@@ -141,11 +138,7 @@
     <div class="no-device-screen" id="noDeviceWait" aria-label="Scanning for devices">
       <div class="no-device-content">
         <div class="no-device-brand">JoyType</div>
-        <svg class="no-device-bloom no-device-svg" viewBox="0 0 100 100" fill="none" aria-hidden="true">
-          <g id="noDeviceWaitGroup" class="no-device-breath-group">
-            <g id="noDeviceWaitParticles" class="no-device-particles"></g>
-          </g>
-        </svg>
+        <canvas class="no-device-bloom no-device-canvas" id="noDeviceWaitCanvas" width="350" height="234" aria-hidden="true"></canvas>
         <div class="no-device-status" role="status" aria-live="polite">SCANNING...</div>
         <button type="button" class="no-device-skip" id="skipDeviceWait" data-no-window-drag>SKIP</button>
         <div class="no-device-permission" id="noDevicePermission" role="alert" aria-live="polite" hidden>
@@ -156,6 +149,7 @@
     </div>
   </div></div>
 </div>
-<script src="app.js?v=mac-shortcuts-1"></script>
+<script src="device-definitions.generated.js?v=device-contract-1"></script>
+<script src="app.js?v=scanning-canvas-1"></script>
 </body>
 </html>

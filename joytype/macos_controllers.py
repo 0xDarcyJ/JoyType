@@ -21,15 +21,17 @@ from typing import Callable, Iterator
 from . import hid_reader
 from .device import (
     HAPTIC_CLICK,
-    JOYCON_L_CONTROLS,
-    JOYCON_R_CONTROLS,
     DeviceInfo,
     DeviceRuntimeStatus,
     InputReadSettings,
     JoyConHidSession,
 )
+from .device_definition import (
+    IINE_MINI_DEVICE_DEFINITION,
+    JOYCON_L_DEVICE_DEFINITION,
+    JOYCON_R_DEVICE_DEFINITION,
+)
 from .macos_iine import (
-    IINE_CONTROLS,
     IINE_DEVICE_ID,
     IINE_IOHID_MATCHING,
     IINE_PRODUCT_ID,
@@ -61,6 +63,8 @@ SIMPLE_HID_REPORT_MODE = 0x3F
 ACTIVE_SIDE_SWITCH_SUPPRESS_S = 0.8
 REPORT_MODE_SET_ATTEMPTS = 3
 REPORT_MODE_SET_INTERVAL_S = 0.03
+OWNER_PUMP_INTERVAL_MS = 16
+RECOVERY_PUMP_INTERVAL_S = 0.25
 
 
 @dataclass(frozen=True)
@@ -70,21 +74,36 @@ class MacControllerDescriptor:
     product_id: int
 
 
+@dataclass(frozen=True)
+class _OwnerReportCommand:
+    native_key: int
+    payload: bytes
+    delay_after_s: float = 0.0
+
+
+@dataclass
+class _OwnerCommandSequence:
+    label: str
+    commands: deque[_OwnerReportCommand]
+    on_complete: Callable[[bool], None]
+    next_due_at: float = 0.0
+
+
 def _descriptor_for_product(product_id: int) -> MacControllerDescriptor | None:
     return {
         hid_reader.JOYCON_L_PRODUCT_ID: MacControllerDescriptor(
             MACOS_JOYCON_L_ID,
-            "Joy-Con (L)",
+            JOYCON_L_DEVICE_DEFINITION.family.display_name,
             hid_reader.JOYCON_L_PRODUCT_ID,
         ),
         hid_reader.JOYCON_R_PRODUCT_ID: MacControllerDescriptor(
             MACOS_JOYCON_R_ID,
-            "Joy-Con (R)",
+            JOYCON_R_DEVICE_DEFINITION.family.display_name,
             hid_reader.JOYCON_R_PRODUCT_ID,
         ),
         IINE_PRODUCT_ID: MacControllerDescriptor(
             IINE_DEVICE_ID,
-            "IINE Gamebrick Mini",
+            IINE_MINI_DEVICE_DEFINITION.family.display_name,
             IINE_PRODUCT_ID,
         ),
     }.get(int(product_id))
@@ -222,15 +241,21 @@ class _IOKitMacControllerRuntime:
         self._last_report_at: dict[int, float] = {}
         self._last_write_at: dict[int, float] = {}
         self._matched_at: dict[int, float] = {}
+        self._clock = time.monotonic
         self._trace_enabled = os.environ.get("JOYTYPE_INPUT_TRACE") == "1"
         self._trace_total: dict[int, int] = {}
         self._trace_valid: dict[int, int] = {}
         self._trace_simple: dict[int, int] = {}
-        self._trace_last = time.monotonic()
+        self._trace_last = self._clock()
         self._last_activity_at: dict[int, float] = {}
         self._active_joycon_key: int | None = None
         self._standby_joycon_key: int | None = None
+        self._pending_standby_joycon_key: int | None = None
         self._active_switch_suppress_until = 0.0
+        self._owner_sequences: deque[_OwnerCommandSequence] = deque()
+        self._active_owner_sequence: _OwnerCommandSequence | None = None
+        self._initializing_joycons: set[int] = set()
+        self._last_recovery_pump_at = float("-inf")
         self._reconciling_arbitration = False
         self._closed = False
         self._configure_functions()
@@ -379,7 +404,7 @@ class _IOKitMacControllerRuntime:
         self._buffers[key] = buffer
         self._devices[key] = int(product_id)
         self._native_refs[key] = int(device)
-        now = time.monotonic()
+        now = self._clock()
         self._matched_at[key] = now
         self._last_write_at[key] = 0.0
         self._trace_total[key] = 0
@@ -395,13 +420,7 @@ class _IOKitMacControllerRuntime:
         )
         self._on_connected(key, int(product_id))
         if int(product_id) in hid_reader.NINTENDO_PRODUCT_IDS:
-            try:
-                hid_reader.initialize_controller(_NativeWriter(self, key))
-            except OSError:
-                log.warning(
-                    "initial macOS Joy-Con report-mode handshake failed",
-                    exc_info=True,
-                )
+            self._schedule_initial_joycon_handshake(key)
         log.info(
             "macOS shared input matched %s",
             _descriptor_for_product(int(product_id)).display_name,
@@ -429,6 +448,9 @@ class _IOKitMacControllerRuntime:
         self._trace_valid.pop(key, None)
         self._trace_simple.pop(key, None)
         self._last_activity_at.pop(key, None)
+        self._initializing_joycons.discard(key)
+        if key == self._pending_standby_joycon_key:
+            self._pending_standby_joycon_key = None
         if product_id is not None:
             if error is not None:
                 log.warning(
@@ -464,7 +486,7 @@ class _IOKitMacControllerRuntime:
         if product_id is None:
             return
         report = bytes(data[: int(length)])
-        now = time.monotonic()
+        now = self._clock()
         valid = _is_valid_input_report(product_id, report)
         if valid:
             self._last_report_at[key] = now
@@ -554,13 +576,16 @@ class _IOKitMacControllerRuntime:
                 error=OSError(result, "macOS controller output report failed"),
             )
             return -1
-        self._last_write_at[int(native_key)] = time.monotonic()
+        self._last_write_at[int(native_key)] = self._clock()
         return len(payload)
 
     def write_report(self, native_key: int, data: bytes) -> int:
         payload = bytes(data)
         if (
-            int(native_key) == self._standby_joycon_key
+            int(native_key) in {
+                self._standby_joycon_key,
+                self._pending_standby_joycon_key,
+            }
             and self._is_full_report_mode_write(payload)
         ):
             return len(payload)
@@ -580,131 +605,311 @@ class _IOKitMacControllerRuntime:
         payload[11] = argument
         return bytes(payload)
 
-    def _set_joycon_report_mode(self, key: int, mode: int) -> bool:
-        if key not in self._native_refs:
-            return False
-        imu_off = self._subcommand_payload(
-            hid_reader.SUBCMD_ENABLE_IMU,
-            0x00,
-            0,
-        )
-        if self._write_native_report(key, imu_off) <= 0:
-            return False
-        for packet_num in range(1, REPORT_MODE_SET_ATTEMPTS + 1):
-            time.sleep(REPORT_MODE_SET_INTERVAL_S)
-            payload = self._subcommand_payload(
-                hid_reader.SUBCMD_SET_REPORT_MODE,
-                mode,
-                packet_num,
+    def _enqueue_owner_sequence(
+        self,
+        label: str,
+        commands: list[_OwnerReportCommand],
+        on_complete: Callable[[bool], None],
+    ) -> None:
+        if not commands:
+            on_complete(True)
+            return
+        self._owner_sequences.append(_OwnerCommandSequence(
+            label=label,
+            commands=deque(commands),
+            on_complete=on_complete,
+        ))
+
+    def _finish_owner_sequence(self, success: bool) -> None:
+        sequence = self._active_owner_sequence
+        self._active_owner_sequence = None
+        if sequence is None:
+            return
+        if not success:
+            log.warning("macOS owner command sequence failed: %s", sequence.label)
+        sequence.on_complete(success)
+
+    def _advance_owner_commands(self) -> None:
+        """Advance queued native writes without sleeping on the Cocoa owner."""
+
+        while not self._closed:
+            if self._active_owner_sequence is None:
+                if not self._owner_sequences:
+                    return
+                self._active_owner_sequence = self._owner_sequences.popleft()
+                self._active_owner_sequence.next_due_at = self._clock()
+            sequence = self._active_owner_sequence
+            if sequence is None:
+                continue
+            if self._clock() < sequence.next_due_at:
+                return
+            if not sequence.commands:
+                self._finish_owner_sequence(True)
+                continue
+            command = sequence.commands.popleft()
+            if self._write_native_report(
+                command.native_key,
+                command.payload,
+            ) <= 0:
+                self._finish_owner_sequence(False)
+                continue
+            if not sequence.commands:
+                self._finish_owner_sequence(True)
+                continue
+            sequence.next_due_at = self._clock() + max(
+                0.0,
+                command.delay_after_s,
             )
-            if self._write_native_report(key, payload) <= 0:
-                return False
-        return True
+            if command.delay_after_s > 0:
+                return
+
+    def _report_mode_commands(
+        self,
+        key: int,
+        mode: int,
+    ) -> list[_OwnerReportCommand]:
+        commands = [_OwnerReportCommand(
+            key,
+            self._subcommand_payload(hid_reader.SUBCMD_ENABLE_IMU, 0x00, 0),
+            REPORT_MODE_SET_INTERVAL_S,
+        )]
+        commands.extend(
+            _OwnerReportCommand(
+                key,
+                self._subcommand_payload(
+                    hid_reader.SUBCMD_SET_REPORT_MODE,
+                    mode,
+                    packet_num,
+                ),
+                (
+                    REPORT_MODE_SET_INTERVAL_S
+                    if packet_num < REPORT_MODE_SET_ATTEMPTS
+                    else 0.0
+                ),
+            )
+            for packet_num in range(1, REPORT_MODE_SET_ATTEMPTS + 1)
+        )
+        return commands
+
+    def _initial_joycon_commands(self, key: int) -> list[_OwnerReportCommand]:
+        settle = hid_reader.SUBCOMMAND_SETTLE_S
+        commands = [
+            _OwnerReportCommand(
+                key,
+                self._subcommand_payload(hid_reader.SUBCMD_ENABLE_IMU, 0x01, 0),
+                settle,
+            ),
+            _OwnerReportCommand(
+                key,
+                self._subcommand_payload(
+                    hid_reader.SUBCMD_ENABLE_VIBRATION,
+                    0x01,
+                    1,
+                ),
+                settle,
+            ),
+            _OwnerReportCommand(
+                key,
+                self._subcommand_payload(
+                    hid_reader.SUBCMD_SET_REPORT_MODE,
+                    hid_reader.SUBCMD_ARG_FULL_REPORT,
+                    2,
+                ),
+                settle,
+            ),
+        ]
+        commands.extend(
+            _OwnerReportCommand(
+                key,
+                self._subcommand_payload(
+                    hid_reader.SUBCMD_SET_PLAYER_LIGHTS,
+                    hid_reader.SUBCMD_ARG_PLAYER_1,
+                    3 + attempt,
+                ),
+                (
+                    settle
+                    if attempt + 1 < hid_reader.PLAYER_LIGHT_SET_ATTEMPTS
+                    else 0.0
+                ),
+            )
+            for attempt in range(hid_reader.PLAYER_LIGHT_SET_ATTEMPTS)
+        )
+        return commands
+
+    def _schedule_initial_joycon_handshake(self, key: int) -> None:
+        self._initializing_joycons.add(key)
+
+        def completed(success: bool) -> None:
+            self._initializing_joycons.discard(key)
+            if not success and key in self._native_refs:
+                self._retire_device(
+                    key,
+                    error=OSError("initial macOS Joy-Con handshake failed"),
+                )
+            self._reconcile_joycon_arbitration()
+
+        self._enqueue_owner_sequence(
+            f"initialize Joy-Con {key}",
+            self._initial_joycon_commands(key),
+            completed,
+        )
+
+    def _restore_full_report_then_reconcile(self, key: int) -> None:
+        self._active_joycon_key = None
+        self._standby_joycon_key = None
+        self._pending_standby_joycon_key = None
+        self._active_switch_suppress_until = 0.0
+        if key not in self._native_refs:
+            self._reconciling_arbitration = False
+            self._reconcile_joycon_arbitration()
+            return
+
+        def restored(_success: bool) -> None:
+            self._reconciling_arbitration = False
+            self._reconcile_joycon_arbitration()
+
+        self._enqueue_owner_sequence(
+            f"restore full-report Joy-Con {key}",
+            self._report_mode_commands(
+                key,
+                hid_reader.SUBCMD_ARG_FULL_REPORT,
+            ),
+            restored,
+        )
 
     def _reconcile_joycon_arbitration(self) -> None:
-        if self._closed or self._reconciling_arbitration:
+        if (
+            self._closed
+            or self._reconciling_arbitration
+            or self._initializing_joycons
+        ):
             return
-        self._reconciling_arbitration = True
-        try:
-            joycon_keys = [
-                key
-                for key, product_id in self._devices.items()
-                if product_id in hid_reader.NINTENDO_PRODUCT_IDS
-            ]
-            iine_present = IINE_PRODUCT_ID in self._devices.values()
-            should_arbitrate = len(joycon_keys) == 2 and iine_present
-            if not should_arbitrate:
-                standby = self._standby_joycon_key
+        joycon_keys = [
+            key
+            for key, product_id in self._devices.items()
+            if product_id in hid_reader.NINTENDO_PRODUCT_IDS
+        ]
+        iine_present = IINE_PRODUCT_ID in self._devices.values()
+        should_arbitrate = len(joycon_keys) == 2 and iine_present
+        if not should_arbitrate:
+            standby = self._standby_joycon_key
+            if standby in joycon_keys:
+                self._reconciling_arbitration = True
+                self._restore_full_report_then_reconcile(standby)
+            else:
                 self._active_joycon_key = None
                 self._standby_joycon_key = None
                 self._active_switch_suppress_until = 0.0
-                if standby in joycon_keys:
-                    self._set_joycon_report_mode(
-                        standby,
-                        hid_reader.SUBCMD_ARG_FULL_REPORT,
-                    )
-                return
+            return
+        if (
+            self._active_joycon_key in joycon_keys
+            and self._standby_joycon_key in joycon_keys
+        ):
+            return
+        active = max(
+            joycon_keys,
+            key=lambda key: (
+                self._last_activity_at.get(key, 0.0),
+                self._devices.get(key) == hid_reader.JOYCON_R_PRODUCT_ID,
+            ),
+        )
+        standby = next(key for key in joycon_keys if key != active)
+        self._reconciling_arbitration = True
+        self._pending_standby_joycon_key = standby
+        commands = self._report_mode_commands(standby, SIMPLE_HID_REPORT_MODE)
+        commands.extend(self._report_mode_commands(
+            active,
+            hid_reader.SUBCMD_ARG_FULL_REPORT,
+        ))
+
+        def entered(success: bool) -> None:
             if (
-                self._active_joycon_key in joycon_keys
-                and self._standby_joycon_key in joycon_keys
+                success
+                and active in self._native_refs
+                and standby in self._native_refs
+                and IINE_PRODUCT_ID in self._devices.values()
             ):
+                self._active_joycon_key = active
+                self._standby_joycon_key = standby
+                self._pending_standby_joycon_key = None
+                self._active_switch_suppress_until = (
+                    self._clock() + ACTIVE_SIDE_SWITCH_SUPPRESS_S
+                )
+                self._reconciling_arbitration = False
+                log.info(
+                    "macOS three-controller arbitration active=%s standby=%s",
+                    _descriptor_for_product(self._devices[active]).display_name,
+                    _descriptor_for_product(self._devices[standby]).display_name,
+                )
+                if self._on_ready is not None:
+                    self._on_ready(standby, self._devices[standby])
                 return
-            active = max(
-                joycon_keys,
-                key=lambda key: (
-                    self._last_activity_at.get(key, 0.0),
-                    self._devices.get(key) == hid_reader.JOYCON_R_PRODUCT_ID,
-                ),
-            )
-            standby = next(key for key in joycon_keys if key != active)
-            standby_ready = self._set_joycon_report_mode(
-                standby,
-                SIMPLE_HID_REPORT_MODE,
-            )
-            if not standby_ready:
-                return
-            active_ready = self._set_joycon_report_mode(
-                active,
-                hid_reader.SUBCMD_ARG_FULL_REPORT,
-            )
-            if not active_ready:
-                if standby in self._native_refs:
-                    self._set_joycon_report_mode(
-                        standby,
-                        hid_reader.SUBCMD_ARG_FULL_REPORT,
-                    )
-                return
-            self._active_joycon_key = active
-            self._standby_joycon_key = standby
-            self._active_switch_suppress_until = (
-                time.monotonic() + ACTIVE_SIDE_SWITCH_SUPPRESS_S
-            )
-            log.info(
-                "macOS three-controller arbitration active=%s standby=%s",
-                _descriptor_for_product(self._devices[active]).display_name,
-                _descriptor_for_product(self._devices[standby]).display_name,
-            )
-            if self._on_ready is not None:
-                self._on_ready(standby, self._devices[standby])
-        finally:
-            self._reconciling_arbitration = False
+            self._restore_full_report_then_reconcile(standby)
+
+        self._enqueue_owner_sequence(
+            "enter macOS three-controller policy",
+            commands,
+            entered,
+        )
 
     def _switch_active_joycon(self, target: int) -> None:
         previous = self._active_joycon_key
         if (
-            previous is None
+            self._reconciling_arbitration
+            or previous is None
             or target == previous
             or target != self._standby_joycon_key
         ):
             return
-        if not self._set_joycon_report_mode(previous, SIMPLE_HID_REPORT_MODE):
-            return
-        if not self._set_joycon_report_mode(
+        self._reconciling_arbitration = True
+        self._pending_standby_joycon_key = previous
+        commands = self._report_mode_commands(previous, SIMPLE_HID_REPORT_MODE)
+        commands.extend(self._report_mode_commands(
             target,
             hid_reader.SUBCMD_ARG_FULL_REPORT,
-        ):
-            self._active_joycon_key = None
-            self._standby_joycon_key = None
-            self._active_switch_suppress_until = 0.0
-            if previous in self._native_refs:
-                self._set_joycon_report_mode(
-                    previous,
-                    hid_reader.SUBCMD_ARG_FULL_REPORT,
+        ))
+
+        def switched(success: bool) -> None:
+            if (
+                success
+                and previous in self._native_refs
+                and target in self._native_refs
+            ):
+                self._active_joycon_key = target
+                self._standby_joycon_key = previous
+                self._pending_standby_joycon_key = None
+                self._active_switch_suppress_until = (
+                    self._clock() + ACTIVE_SIDE_SWITCH_SUPPRESS_S
                 )
-            return
-        self._active_joycon_key = target
-        self._standby_joycon_key = previous
-        self._active_switch_suppress_until = (
-            time.monotonic() + ACTIVE_SIDE_SWITCH_SUPPRESS_S
-        )
-        log.info(
-            "macOS three-controller active Joy-Con switched %s -> %s",
-            _descriptor_for_product(self._devices[previous]).display_name,
-            _descriptor_for_product(self._devices[target]).display_name,
+                self._reconciling_arbitration = False
+                log.info(
+                    "macOS three-controller active Joy-Con switched %s -> %s",
+                    _descriptor_for_product(self._devices[previous]).display_name,
+                    _descriptor_for_product(self._devices[target]).display_name,
+                )
+                return
+            self._restore_full_report_then_reconcile(previous)
+
+        self._enqueue_owner_sequence(
+            f"switch active Joy-Con {previous} -> {target}",
+            commands,
+            switched,
         )
 
+    def pump(self) -> None:
+        """Advance owner commands and low-frequency recovery without blocking."""
+
+        self._advance_owner_commands()
+        if self._active_owner_sequence is not None or self._owner_sequences:
+            return
+        now = self._clock()
+        if now - self._last_recovery_pump_at < RECOVERY_PUMP_INTERVAL_S:
+            return
+        self._last_recovery_pump_at = now
+        self.recover_silent_joycons()
+
     def recover_silent_joycons(self) -> None:
-        now = time.monotonic()
+        now = self._clock()
         for key, product_id in tuple(self._devices.items()):
             if product_id not in hid_reader.NINTENDO_PRODUCT_IDS:
                 continue
@@ -748,8 +953,12 @@ class _IOKitMacControllerRuntime:
         self._native_refs.clear()
         self._trace_simple.clear()
         self._last_activity_at.clear()
+        self._owner_sequences.clear()
+        self._active_owner_sequence = None
+        self._initializing_joycons.clear()
         self._active_joycon_key = None
         self._standby_joycon_key = None
+        self._pending_standby_joycon_key = None
 
 
 class MainThreadMacControllerBackend:
@@ -839,7 +1048,11 @@ class MainThreadMacControllerBackend:
     def pump(self) -> None:
         self._assert_owner_thread()
         if not self._closed:
-            self._runtime.recover_silent_joycons()
+            owner_pump = getattr(self._runtime, "pump", None)
+            if callable(owner_pump):
+                owner_pump()
+            else:
+                self._runtime.recover_silent_joycons()
 
     def discover(self) -> list[MacControllerDescriptor]:
         with self._lock:
@@ -1008,33 +1221,37 @@ class MacControllerInputAdapter:
     @classmethod
     def _info(cls, descriptor: MacControllerDescriptor) -> DeviceInfo:
         if descriptor.product_id == hid_reader.JOYCON_L_PRODUCT_ID:
+            family = JOYCON_L_DEVICE_DEFINITION.family
             return DeviceInfo(
                 id=descriptor.id,
-                display_name=descriptor.display_name,
+                display_name=family.display_name,
                 adapter_name=cls.name,
-                layout_id="joycon-l",
-                controls=JOYCON_L_CONTROLS,
-                capabilities=(HAPTIC_CLICK,),
+                layout_id=family.layout_id,
+                controls=family.controls,
+                capabilities=family.capabilities,
                 physical_id=descriptor.id,
                 auto_open_siblings=True,
             )
         if descriptor.product_id == hid_reader.JOYCON_R_PRODUCT_ID:
+            family = JOYCON_R_DEVICE_DEFINITION.family
             return DeviceInfo(
                 id=descriptor.id,
-                display_name=descriptor.display_name,
+                display_name=family.display_name,
                 adapter_name=cls.name,
-                layout_id="joycon-r",
-                controls=JOYCON_R_CONTROLS,
-                capabilities=(HAPTIC_CLICK,),
+                layout_id=family.layout_id,
+                controls=family.controls,
+                capabilities=family.capabilities,
                 physical_id=descriptor.id,
                 auto_open_siblings=True,
             )
+        family = IINE_MINI_DEVICE_DEFINITION.family
         return DeviceInfo(
             id=descriptor.id,
-            display_name=descriptor.display_name,
+            display_name=family.display_name,
             adapter_name=cls.name,
-            layout_id="iine-mini",
-            controls=IINE_CONTROLS,
+            layout_id=family.layout_id,
+            controls=family.controls,
+            capabilities=family.capabilities,
             physical_id=descriptor.id,
             auto_open_siblings=True,
         )

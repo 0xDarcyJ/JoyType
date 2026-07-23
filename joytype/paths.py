@@ -9,7 +9,7 @@ working directory.
 
 Development mode (``python joytype_gui.py``): the checked-in release defaults
 live in ``config.default.yaml`` or the platform-specific variant; the GUI writes
-to ignored ``config.local.yaml`` so local edits do not leak into release
+to local ``config.local.yaml`` so edits stay separate from release defaults
 packages.
 """
 
@@ -144,7 +144,7 @@ def ensure_runtime_config_path(root: Path | None = None) -> Path:
     Windows frozen builds use ``config.yaml`` beside ``JoyType.exe``. macOS
     frozen builds use ``~/Library/Application Support/JoyType/config.yaml`` so
     GUI edits do not invalidate the app bundle's code identity. Development
-    uses ignored ``config.local.yaml``, created from the platform-specific
+    uses local ``config.local.yaml``, created from the platform-specific
     release default on first run. This keeps the release template separate from
     local GUI edits.
     """
@@ -198,7 +198,7 @@ def default_config_path(name: str = DEFAULT_NAME) -> Path:
          user-facing config is missing.
       3. Copy bundled legacy ``config.yaml`` there if present in an old build.
 
-    Dev mode: ignored ``config.local.yaml`` copied from the platform-specific
+    Dev mode: local ``config.local.yaml`` copied from the platform-specific
     release default.
     """
     if name == DEFAULT_NAME:
